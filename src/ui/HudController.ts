@@ -25,6 +25,7 @@ export interface HudCallbacks {
   onCancelAction: () => void;
   onToggleSpeed: () => void;
   onTogglePause: () => void;
+  onToggleFullscreen: () => void;
   onToggleMute: () => void;
   onToggleMusic: () => void;
   onVolumeChange: (volume: number) => void;
@@ -71,6 +72,7 @@ export class HudController {
 
   private btnSpeed = document.getElementById('btn-speed') as HTMLButtonElement;
   private btnPause = document.getElementById('btn-pause') as HTMLButtonElement;
+  private btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement | null;
   private btnMusicMute = document.getElementById('btn-music-mute') as HTMLButtonElement;
   private btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
   private volumeSlider = document.getElementById('volume-slider') as HTMLInputElement;
@@ -190,6 +192,7 @@ export class HudController {
   private bindControls(): void {
     this.btnSpeed.addEventListener('click', () => this.callbacks.onToggleSpeed());
     this.btnPause.addEventListener('click', () => this.callbacks.onTogglePause());
+    this.btnFullscreen?.addEventListener('click', () => this.callbacks.onToggleFullscreen());
     this.btnMusicMute.addEventListener('click', () => this.callbacks.onToggleMusic());
     this.btnMute.addEventListener('click', () => this.callbacks.onToggleMute());
     this.volumeSlider.addEventListener('input', () => {
@@ -231,6 +234,13 @@ export class HudController {
     this.btnMusicMute.title = musicMuted
       ? 'Soundtrack Music: OFF (M)'
       : 'Soundtrack Music: ON (M)';
+  }
+
+  public syncFullscreenControl(supported: boolean, active: boolean): void {
+    if (!this.btnFullscreen) return;
+    this.btnFullscreen.classList.toggle('hidden', !supported);
+    this.btnFullscreen.classList.toggle('active', active);
+    this.btnFullscreen.title = active ? 'Exit Fullscreen' : 'Enter Immersive Fullscreen';
   }
 
   public showBossBanner(

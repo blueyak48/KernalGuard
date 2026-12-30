@@ -6,6 +6,7 @@ interface BeforeInstallPromptEvent extends Event {
 export interface PwaCallbacks {
   onInstallAvailabilityChange: (available: boolean) => void;
   onUpdateReady: () => void;
+  onFullscreenChange?: (isFullscreen: boolean) => void;
 }
 
 export class PwaManager {
@@ -22,7 +23,81 @@ export class PwaManager {
     if (typeof window === 'undefined') return;
 
     this.bindInstallPrompt();
+    this.bindFullscreenEvents();
     this.registerServiceWorker();
+  }
+
+  public isFullscreenSupported(): boolean {
+    if (typeof document === 'undefined') return false;
+    const doc = document as Document & { webkitFullscreenEnabled?: boolean };
+    return Boolean(doc.fullscreenEnabled || doc.webkitFullscreenEnabled);
+  }
+
+  public isFullscreen(): boolean {
+    if (typeof document === 'undefined') return false;
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+  }
+
+  public async enterFullscreen(): Promise<boolean> {
+    if (!this.isFullscreenSupported() || this.isFullscreen()) return this.isFullscreen();
+    try {
+      const root = document.documentElement as HTMLElement & {
+        webkitRequestFullscreen?: () => Promise<void> | void;
+      };
+      if (typeof root.requestFullscreen === 'function') {
+        await root.requestFullscreen({ navigationUI: 'hide' });
+        return true;
+      }
+      if (typeof root.webkitRequestFullscreen === 'function') {
+        await root.webkitRequestFullscreen();
+        return true;
+      }
+    } catch {
+      // Ignore if browser rejects fullscreen outside a direct user gesture
+    }
+    return false;
+  }
+
+  public async exitFullscreen(): Promise<void> {
+    if (!this.isFullscreen()) return;
+    try {
+      const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> | void };
+      if (typeof doc.exitFullscreen === 'function') {
+        await doc.exitFullscreen();
+      } else if (typeof doc.webkitExitFullscreen === 'function') {
+        await doc.webkitExitFullscreen();
+      }
+    } catch {
+      // Ignore exit errors
+    }
+  }
+
+  public async toggleFullscreen(): Promise<boolean> {
+    if (this.isFullscreen()) {
+      await this.exitFullscreen();
+      return false;
+    }
+    return this.enterFullscreen();
+  }
+
+  public isTouchMobile(): boolean {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return (
+      window.matchMedia('(pointer: coarse)').matches &&
+      Math.min(window.innerWidth, window.innerHeight) <= 600
+    );
+  }
+
+  private bindFullscreenEvents(): void {
+    const notify = () => {
+      const active = this.isFullscreen();
+      document.documentElement.classList.toggle('is-fullscreen', active);
+      this.callbacks.onFullscreenChange?.(active);
+    };
+    document.addEventListener('fullscreenchange', notify);
+    document.addEventListener('webkitfullscreenchange', notify);
+    notify();
   }
 
   public isStandalone(): boolean {

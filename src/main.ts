@@ -192,6 +192,12 @@ class KernelGuardApp {
       onCancelAction: () => this.cancelActiveTool(),
       onToggleSpeed: () => this.engine.cycleSpeed(),
       onTogglePause: () => this.engine.togglePause(),
+      onToggleFullscreen: () => {
+        void this.pwa.toggleFullscreen().then((entered) => {
+          if (entered) void this.pwa.tryLockLandscape();
+          this.renderer.resize();
+        });
+      },
       onToggleMute: () => this.toggleMute(),
       onToggleMusic: () => this.toggleMusicMute(),
       onVolumeChange: (v) => this.setVolume(v),
@@ -206,8 +212,13 @@ class KernelGuardApp {
       onUpdateReady: () => {
         this.pwaUpdateToast?.classList.remove('hidden');
       },
+      onFullscreenChange: (active) => {
+        this.hud.syncFullscreenControl(this.pwa.isFullscreenSupported(), active);
+        this.renderer.resize();
+      },
     });
     this.pwa.init();
+    this.hud.syncFullscreenControl(this.pwa.isFullscreenSupported(), this.pwa.isFullscreen());
 
     document.getElementById('btn-pwa-reload')?.addEventListener('click', () => {
       this.pwa.applyUpdate();
@@ -365,7 +376,14 @@ class KernelGuardApp {
     this.isPostBossCelebration = false;
     this.portraitOverride = false;
     this.rotateOverlay?.classList.remove('dismissed');
-    void this.pwa.tryLockLandscape();
+    if (this.pwa.isTouchMobile()) {
+      void this.pwa.enterFullscreen().finally(() => {
+        void this.pwa.tryLockLandscape();
+        this.renderer.resize();
+      });
+    } else {
+      void this.pwa.tryLockLandscape();
+    }
     this.syncMusic();
     this.renderer.resetCamera();
     this.renderer.resize();
@@ -394,7 +412,14 @@ class KernelGuardApp {
     this.isPostBossCelebration = false;
     this.portraitOverride = false;
     this.rotateOverlay?.classList.remove('dismissed');
-    void this.pwa.tryLockLandscape();
+    if (this.pwa.isTouchMobile()) {
+      void this.pwa.enterFullscreen().finally(() => {
+        void this.pwa.tryLockLandscape();
+        this.renderer.resize();
+      });
+    } else {
+      void this.pwa.tryLockLandscape();
+    }
     this.syncMusic();
     this.renderer.resetCamera();
     this.renderer.resize();
