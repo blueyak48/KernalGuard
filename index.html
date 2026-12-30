@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>KERNEL GUARD // Endless Roguelite Antivirus TD</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%23071117'/%3E%3Crect x='14' y='14' width='36' height='36' rx='4' fill='none' stroke='%2322d3ee' stroke-width='3'/%3E%3Cpath d='M32 20 L42 25 V33 C42 39 37 43 32 45 C27 43 22 39 22 33 V25 Z' fill='%2322d3ee' fill-opacity='0.25' stroke='%2334d399' stroke-width='2.5'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Active Game Screen -->
+      <div id="game-screen" class="game-screen hidden">
+        <header id="hud-top" class="hud-top">
+          <div class="hud-group hud-left">
+            <div class="map-pill">
+              <span id="hud-map-code" class="map-code">NIC-01</span>
+              <span id="hud-map-name" class="map-name">PERIMETER BUS</span>
+            </div>
+
+            <div class="telemetry-chip integrity-chip" title="CPU System Integrity">
+              <span class="chip-label">CPU</span>
+              <div class="integrity-track">
+                <div id="hud-integrity-bar" class="integrity-fill" style="width: 100%"></div>
+              </div>
+              <span id="hud-integrity-text" class="chip-value">20/20</span>
+            </div>
+
+            <div class="telemetry-chip clk-chip" title="Clock Cycles (In-Run Currency)">
+              <span class="chip-icon clk-glyph">⚡</span>
+              <span id="hud-clk" class="chip-value gold">190</span>
+              <span class="chip-unit">CLK</span>
+            </div>
+
+            <div class="telemetry-chip data-chip" id="hud-data-chip" title="Unbanked Sector Threat Data — defeat the Apex Boss (W10/20/30) to bank at current CPU %">
+              <span class="chip-icon data-glyph">⬡</span>
+              <span id="hud-data" class="chip-value sky">0</span>
+              <span id="hud-data-unit" class="chip-unit">SECTOR</span>
+            </div>
+
+            <div class="telemetry-chip wave-chip" title="Endless Wave">
+              <span class="chip-label">WAVE</span>
+              <span id="hud-wave" class="chip-value cyan">0</span>
+            </div>
+
+            <div id="hud-sector-boss" class="sector-boss-chip" title="Incoming Sector Apex Boss & Wave Faction Bias">
+              <span class="sector-boss-dot">◆</span>
+              <span id="hud-sector-boss-text">W10: STUX</span>
+            </div>
+
+            <span id="hud-bios-badge" class="bios-hud-badge hidden" title="Active BIOS Overclock Risk Modifiers">BIOS +0%</span>
+
+            <button id="btn-patches" class="hud-btn patches-pill hidden" title="View Active Drafted Patches">
+              PATCHES: <span id="hud-patches-count">0</span>
+            </button>
+          </div>
+
+          <div class="hud-group hud-right">
+            <button id="btn-speed" class="hud-btn" title="Toggle Simulation Speed (F)">1×</button>
+            <button id="btn-pause" class="hud-btn" title="Pause / Resume (Space)">⏸</button>
+            <div class="audio-control">
+              <button id="btn-music-mute" class="hud-btn" title="Toggle Soundtrack Music (M)" aria-label="Toggle Soundtrack Music">🎵</button>
+              <button id="btn-mute" class="hud-btn" title="Toggle Audio">🔊</button>
+              <input id="volume-slider" type="range" min="0" max="100" value="65" aria-label="Audio Volume" />
+            </div>
+            <button id="btn-codex" class="hud-btn accent-btn" title="Threat & Defense Codex">CODEX</button>
+            <button id="btn-menu" class="hud-btn" title="Save & Return to Board Select">MENU</button>
+          </div>
+        </header>
+
+        <main id="stage-wrap" class="stage-wrap">
+          <canvas id="game-canvas"></canvas>
+
+          <div id="anomaly-banner" class="anomaly-banner hidden" role="status">
+            <span id="anomaly-code" class="anomaly-badge">ANOMALY</span>
+            <span id="anomaly-text"></span>
+          </div>
+
+          <div id="tutorial-banner" class="tutorial-banner hidden" role="status">
+            <div class="tutorial-top">
+              <span id="tutorial-step-label" class="tutorial-step-label">TUTORIAL // STEP 1 OF 7</span>
+              <div class="tutorial-btns">
+                <button id="btn-tutorial-next" class="tut-btn primary-tut hidden">GOT IT</button>
+                <button id="btn-tutorial-skip" class="tut-btn">SKIP</button>
+              </div>
+            </div>
+            <div id="tutorial-title" class="tutorial-title">MOUNT YOUR FIRST FIREWALLS</div>
+            <div id="tutorial-body" class="tutorial-body"></div>
+          </div>
+
+          <div id="boss-banner" class="boss-banner hidden" role="status" aria-live="polite">
+            <span id="boss-badge-label" class="boss-badge">CRITICAL INTRUSION</span>
+            <span id="boss-banner-text">STUX-CLASS WORM DETECTED ON BUS</span>
+          </div>
+
+          <div id="action-hint" class="action-hint hidden">
+            <span id="action-hint-text">Select a gold socket pad to deploy module</span>
+            <button id="btn-confirm-unlock" class="hint-confirm hidden">⚡ UNLOCK</button>
+            <button id="btn-cancel-action" class="hint-cancel">ESC</button>
+          </div>
+
+          <!-- Active Drafted Patches Drawer -->
+          <div id="active-patches-popover" class="patches-popover hidden">
+            <div class="insp-header">
+              <div>
+                <span class="insp-tag">RUNTIME KERNEL PATCHES</span>
+                <h3 class="insp-name">Active Modifiers</h3>
+              </div>
+              <button id="patches-popover-close" class="icon-close" title="Close">✕</button>
+            </div>
+            <div id="active-patches-list" class="active-patches-list"></div>
+          </div>
+
+          <aside id="tower-inspector" class="tower-inspector hidden" aria-label="Module Inspector">
+            <div class="insp-header">
+              <div>
+                <span id="insp-tag" class="insp-tag">FW-01</span>
+                <h3 id="insp-name" class="insp-name">Firewall Turret</h3>
+                <span id="insp-tier" class="insp-tier">TIER 1</span>
+              </div>
+              <button id="insp-close" class="icon-close" title="Close (Esc)">✕</button>
+            </div>
+
+            <div id="insp-jammed" class="insp-jammed hidden">⚠ EMP JAMMED — REBOOTING</div>
+            <div id="insp-buffs" class="insp-buffs hidden"></div>
+
+            <div id="insp-stats" class="insp-stats"></div>
+
+            <div id="insp-priority-wrap" class="insp-section">
+              <div class="section-label">TARGET PRIORITY <kbd>TAB</kbd></div>
+              <div id="insp-priority-row" class="priority-row">
+                <button class="prio-btn" data-priority="first">FIRST</button>
+                <button class="prio-btn" data-priority="strong">STRONG</button>
+                <button class="prio-btn" data-priority="last">LAST</button>
+                <button class="prio-btn" data-priority="close">CLOSE</button>
+              </div>
+            </div>
+
+            <div id="insp-upgrade-area" class="insp-section"></div>
+
+            <div class="insp-footer">
+              <button id="btn-sell" class="sell-btn">SALVAGE <span id="sell-refund">+45 CLK</span> <kbd>S</kbd></button>
+            </div>
+          </aside>
+        </main>
+
+        <footer id="hud-bottom" class="hud-bottom">
+          <div id="tower-dock" class="tower-dock" aria-label="Defense Modules"></div>
+
+          <div id="ability-dock" class="ability-dock" aria-label="Active System Abilities"></div>
+
+          <div id="wave-dock" class="wave-dock">
+            <div class="wave-preview-wrap">
+              <div class="wave-preview-title" id="wave-preview-title">NEXT WAVE PREVIEW</div>
+              <div id="wave-preview-list" class="wave-preview-list"></div>
+            </div>
+            <button id="btn-next-wave" class="launch-wave-btn">
+              <span id="btn-next-wave-label">DEPLOY WAVE 1</span>
+              <span id="btn-next-wave-bonus" class="early-bonus hidden">+0 CLK</span>
+            </button>
+          </div>
+        </footer>
+      </div>
+
+      <!-- Main Menu / Board Select Overlay -->
+      <section id="menu-overlay" class="menu-overlay">
+        <div class="menu-backdrop-grid"></div>
+        <div class="menu-container">
+          <div class="menu-hero">
+            <div class="hero-eyebrow">ENDLESS ROGUELITE PROTOCOL // v2.0</div>
+            <h1 class="hero-title">
+              <span class="title-kernel">KERNEL</span>
+              <span class="title-guard">GUARD</span>
+            </h1>
+            <p class="hero-subtitle">
+              Boot with a bare Tier-1 Firewall, fight through 10-wave sectors, and defeat Apex Bosses with high CPU Integrity to bank Threat Data, spend it live in the R&amp;D Lab, and draft Overclock Patches.
+            </p>
+            <div class="hero-actions">
+              <button id="menu-lab-btn" class="secondary-btn lab-view-btn">
+                ⬡ R&amp;D SCHEMATIC (VIEW) · <span id="menu-data-balance">0</span> DATA
+              </button>
+              <button id="menu-codex-btn" class="secondary-btn">THREAT CODEX</button>
+              <button id="menu-mute-btn" class="secondary-btn">AUDIO: ON</button>
+              <button id="menu-music-btn" class="secondary-btn">MUSIC: ON</button>
+              <button id="menu-reset-btn" class="secondary-btn danger-outline" title="Wipe all saved DATA, unlocks, scores, and replay tutorial">
+                RESET PROGRESS
+              </button>
+            </div>
+          </div>
+
+          <!-- Suspended Run Resume Banner -->
+          <div id="resume-banner" class="resume-banner hidden">
+            <div class="resume-info">
+              <span class="resume-eyebrow">AUTO-SAVED SESSION DETECTED</span>
+              <div id="resume-summary" class="resume-summary">NIC-01 · Wave 7 · +94 DATA banked so far</div>
+            </div>
+            <div class="resume-actions">
+              <button id="btn-resume-run" class="primary-btn">RESUME RUN</button>
+              <button id="btn-discard-run" class="secondary-btn danger-outline">ABANDON RUN</button>
+            </div>
+          </div>
+
+          <!-- Pre-Run BIOS Overclock Risk Modifiers -->
+          <div id="bios-panel" class="bios-panel">
+            <div class="bios-head">
+              <div>
+                <span class="bios-title">BIOS OVERCLOCK MODIFIERS</span>
+                <span class="bios-sub">Toggle risk switches before boot to multiply Threat Data yield</span>
+              </div>
+              <span id="bios-mult-pill" class="bios-mult-pill">BIOS BONUS: +0% DATA</span>
+            </div>
+            <div id="bios-grid" class="bios-grid"></div>
+          </div>
+
+          <div class="menu-section-header">
+            <span>SELECT MOTHERBOARD TARGET</span>
+            <span id="menu-research-summary" class="menu-hint">R&amp;D: 1 / 22 MODULES · 0 / 29 HW RANKS</span>
+          </div>
+
+          <div id="map-grid" class="map-grid"></div>
+
+          <div class="controls-strip">
+            <span><kbd>1</kbd>–<kbd>6</kbd> Build Module</span>
+            <span><kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd> System Abilities</span>
+            <span><kbd>U</kbd> Upgrade</span>
+            <span><kbd>S</kbd> Salvage</span>
+            <span><kbd>TAB</kbd> Target</span>
+            <span><kbd>SPACE</kbd> Pause</span>
+            <span><kbd>F</kbd> Speed 1×–3×</span>
+            <span><kbd>M</kbd> Music</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- R&D Tech Tree Lab Modal -->
+      <div id="lab-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="lab-title">
+        <div class="modal-card lab-card">
+          <div class="modal-header lab-header">
+            <div>
+              <span class="modal-eyebrow">PERMANENT META-PROGRESSION // TECH TREE</span>
+              <h2 id="lab-title">R&amp;D SECURITY LAB</h2>
+            </div>
+            <div class="lab-header-right">
+              <div class="lab-data-pill">
+                <span class="data-glyph">⬡</span>
+                <span id="lab-data-value">0</span>
+                <span class="chip-unit">DATA</span>
+              </div>
+              <button id="btn-lab-respec" class="secondary-btn respec-btn" title="Refund 100% of spent Threat Data">
+                FREE RESPEC
+              </button>
+              <button id="lab-close" class="icon-close" title="Close (Esc)">✕</button>
+            </div>
+          </div>
+
+          <div id="lab-readonly-banner" class="lab-readonly-banner hidden">
+            🔒 VIEW-ONLY SCHEMATIC — Defeat an Apex Boss (Wave 10, 20, 30…) to bank Sector DATA at your CPU Integrity % and unlock live R&amp;D spending.
+          </div>
+
+          <div id="lab-checkpoint-banner" class="lab-checkpoint-banner hidden">
+            <span id="lab-checkpoint-text">⬡ +0 DATA BANKED AT 100% CPU INTEGRITY</span>
+            <span id="lab-checkpoint-unlock" class="checkpoint-unlock-pill hidden"></span>
+          </div>
+
+          <div id="lab-tutorial-gate" class="lab-tutorial-gate hidden">
+            <div>
+              <strong>🎯 STEP 1 OF 2 — COUNTER STEALTH ROOTKITS</strong>
+              <p>Research <strong>Heuristic Scanner (SCN-05 · 60 DATA)</strong> below so you can detect cloaked Rootkits starting in Wave 12, then continue to your Apex Patch Draft.</p>
+            </div>
+            <button id="btn-lab-skip-tut" class="secondary-btn">SKIP TUTORIAL</button>
+          </div>
+
+          <div class="lab-tabs">
+            <button class="codex-tab active" data-branch="all">ALL BRANCHES</button>
+            <button class="codex-tab" data-branch="hardware">HARDWARE SINKS</button>
+            <button class="codex-tab" data-branch="perimeter">PERIMETER</button>
+            <button class="codex-tab" data-branch="control">CONTROL &amp; AoE</button>
+            <button class="codex-tab" data-branch="systems">SYSTEMS</button>
+          </div>
+
+          <div id="lab-body" class="lab-body"></div>
+
+          <div id="lab-checkpoint-footer" class="lab-checkpoint-footer hidden">
+            <button id="btn-lab-finish-run" class="secondary-btn">END RUN AT CHECKPOINT</button>
+            <button id="btn-lab-continue" class="primary-btn">CONTINUE TO PATCH DRAFT →</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Post-Apex Boss Checkpoint Step 2: Patch Draft Modal -->
+      <div id="draft-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="draft-title">
+        <div class="modal-card draft-card">
+          <div class="draft-header">
+            <div>
+              <span id="draft-eyebrow" class="modal-eyebrow">STEP 2 OF 2 // APEX BOSS REWARD</span>
+              <h2 id="draft-title">INSTALL 1 APEX BOSS PATCH</h2>
+            </div>
+            <div class="draft-header-actions">
+              <button id="btn-checkpoint-lab" class="secondary-btn">
+                ← BACK TO R&amp;D LAB · <span id="checkpoint-vault-data">0</span> DATA
+              </button>
+              <button id="btn-draft-reroll" class="secondary-btn reroll-btn">
+                ↻ REROLL (<span id="draft-rerolls-count">1</span>)
+              </button>
+            </div>
+          </div>
+
+          <div id="checkpoint-bank-banner" class="checkpoint-bank-banner">
+            <span id="checkpoint-bank-text">⬡ +0 DATA BANKED AT 100% CPU INTEGRITY</span>
+            <span id="checkpoint-unlock-pill" class="checkpoint-unlock-pill hidden"></span>
+          </div>
+
+          <div class="draft-section-label" id="draft-section-label">SELECT 1 RUNTIME PATCH TO ENTER THE NEXT 10-WAVE SECTOR:</div>
+          <div id="draft-cards" class="draft-cards"></div>
+
+          <div class="draft-footer">
+            <button id="btn-checkpoint-finish" class="secondary-btn">
+              END RUN AT CHECKPOINT (KEEP BANKED DATA)
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Threat & Defense Codex Modal -->
+      <div id="codex-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="codex-title">
+        <div class="modal-card codex-card">
+          <div class="modal-header">
+            <div>
+              <span class="modal-eyebrow">DATABASE // REFERENCE</span>
+              <h2 id="codex-title">KERNEL GUARD CODEX</h2>
+            </div>
+            <button id="codex-close" class="icon-close" title="Close (Esc)">✕</button>
+          </div>
+          <div class="codex-tabs">
+            <button class="codex-tab active" data-tab="towers">DEFENSE MODULES (6)</button>
+            <button class="codex-tab" data-tab="enemies">MALWARE THREATS (11)</button>
+            <button class="codex-tab" data-tab="abilities">SYSTEM ABILITIES (3)</button>
+            <button class="codex-tab" data-tab="anomalies">ANOMALIES (6)</button>
+          </div>
+          <div id="codex-body" class="codex-body"></div>
+        </div>
+      </div>
+
+      <!-- Run Summary Modal (Data Extracted / Kernel Panic BSOD) -->
+      <div id="end-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+        <div id="end-card" class="modal-card end-card">
+          <div id="end-eyebrow" class="modal-eyebrow">SYSTEM STATUS</div>
+          <h2 id="end-title" class="end-title">KERNEL PANIC</h2>
+          <p id="end-subtitle" class="end-subtitle"></p>
+          <div id="end-data-banner" class="end-data-banner">⬡ +0 THREAT DATA BANKED</div>
+          <div id="end-unlock-banner" class="end-unlock-banner hidden"></div>
+          <div id="end-stats" class="end-stats"></div>
+          <div class="end-actions">
+            <button id="btn-end-retry" class="primary-btn">NEW RUN</button>
+            <button id="btn-end-menu" class="secondary-btn">BOARD SELECT</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
