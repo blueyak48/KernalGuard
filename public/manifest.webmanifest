@@ -1,0 +1,33 @@
+{
+  "id": "./",
+  "name": "Kernel Guard — Antivirus Tower Defense",
+  "short_name": "Kernel Guard",
+  "description": "Endless neon motherboard roguelite antivirus tower defense.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#04080d",
+  "theme_color": "#07111a",
+  "categories": ["games", "strategy"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

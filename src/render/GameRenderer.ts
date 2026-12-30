@@ -6,6 +6,7 @@ import type { AbilityId, PadDefinition, TowerTypeId, Vec2 } from '../types/game'
 import { EffectsRenderer } from './EffectsRenderer';
 import { EntityRenderer } from './EntityRenderer';
 import { PcbRenderer } from './PcbRenderer';
+import { ViewportCamera } from './ViewportCamera';
 
 export interface RenderUIState {
   selectedTowerId: string | null;
@@ -24,11 +25,10 @@ export class GameRenderer {
   private entityRenderer = new EntityRenderer();
   public effects = new EffectsRenderer();
 
-  private scale = 1;
-  private offsetX = 0;
-  private offsetY = 0;
+  private camera = new ViewportCamera();
   private dpr = 1;
   private animTime = 0;
+  private isCoarsePointer = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -37,6 +37,10 @@ export class GameRenderer {
       throw new Error('Could not acquire 2D canvas context');
     }
     this.ctx = ctx;
+    this.isCoarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
     this.resize();
   }
 
@@ -44,8 +48,8 @@ export class GameRenderer {
     const parent = this.canvas.parentElement;
     if (!parent) return;
     const rect = parent.getBoundingClientRect();
-    const cssW = Math.max(320, rect.width);
-    const cssH = Math.max(200, rect.height);
+    const cssW = Math.max(240, rect.width);
+    const cssH = Math.max(160, rect.height);
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
 
     this.canvas.width = Math.round(cssW * this.dpr);
@@ -53,21 +57,29 @@ export class GameRenderer {
     this.canvas.style.width = `${cssW}px`;
     this.canvas.style.height = `${cssH}px`;
 
-    const scaleX = cssW / BOARD_WIDTH;
-    const scaleY = cssH / BOARD_HEIGHT;
-    this.scale = Math.min(scaleX, scaleY);
-    this.offsetX = (cssW - BOARD_WIDTH * this.scale) / 2;
-    this.offsetY = (cssH - BOARD_HEIGHT * this.scale) / 2;
+    this.camera.setViewport(cssW, cssH);
+  }
+
+  public getZoom(): number {
+    return this.camera.zoom;
+  }
+
+  public resetCamera(): void {
+    this.camera.reset();
+  }
+
+  public panBy(dx: number, dy: number): void {
+    this.camera.panBy(dx, dy);
+  }
+
+  public zoomAtClientPoint(targetZoom: number, clientX: number, clientY: number): void {
+    const rect = this.canvas.getBoundingClientRect();
+    this.camera.zoomAtLocalPoint(targetZoom, clientX - rect.left, clientY - rect.top);
   }
 
   public clientToBoard(clientX: number, clientY: number): Vec2 {
     const rect = this.canvas.getBoundingClientRect();
-    const localX = clientX - rect.left;
-    const localY = clientY - rect.top;
-    return {
-      x: (localX - this.offsetX) / this.scale,
-      y: (localY - this.offsetY) / this.scale,
-    };
+    return this.camera.localToBoard(clientX - rect.left, clientY - rect.top);
   }
 
   public render(engine: GameEngine, ui: RenderUIState, frameDt: number): void {
@@ -86,11 +98,13 @@ export class GameRenderer {
     ctx.fillStyle = '#03070b';
     ctx.fillRect(0, 0, cssW, cssH);
 
-    // Transform into 1200x720 board space with optional impact shake
+    // Transform into 1200x720 board space with optional impact shake & pinch-zoom camera
     const shakeX = this.effects.shakeIntensity > 0 ? (Math.random() - 0.5) * this.effects.shakeIntensity : 0;
     const shakeY = this.effects.shakeIntensity > 0 ? (Math.random() - 0.5) * this.effects.shakeIntensity : 0;
-    ctx.translate(this.offsetX + shakeX, this.offsetY + shakeY);
-    ctx.scale(this.scale, this.scale);
+    const offset = this.camera.getOffset();
+    const effScale = this.camera.getEffectiveScale();
+    ctx.translate(offset.x + shakeX, offset.y + shakeY);
+    ctx.scale(effScale, effScale);
 
     // Clip cleanly to PCB bounds
     ctx.beginPath();
@@ -179,7 +193,11 @@ export class GameRenderer {
       ctx.fillStyle = '#38bdf8';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('EXECUTION PAUSED // [SPACE] TO RESUME', BOARD_WIDTH / 2, BOARD_HEIGHT / 2);
+      ctx.fillText(
+        this.isCoarsePointer ? 'EXECUTION PAUSED // TAP ▶ TO RESUME' : 'EXECUTION PAUSED // [SPACE] TO RESUME',
+        BOARD_WIDTH / 2,
+        BOARD_HEIGHT / 2
+      );
     }
 
     ctx.restore();

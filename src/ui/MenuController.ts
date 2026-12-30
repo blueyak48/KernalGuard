@@ -15,6 +15,7 @@ export interface MenuCallbacks {
   onOpenCodex: () => void;
   onToggleMute: () => void;
   onToggleMusic: () => void;
+  onInstallApp: () => void;
   onResetProgress: () => void;
   onRetryMap: () => void;
   onReturnToMenu: () => void;
@@ -23,8 +24,11 @@ export interface MenuCallbacks {
 export class MenuController {
   private menuOverlay = document.getElementById('menu-overlay')!;
   private mapGrid = document.getElementById('map-grid')!;
+  private biosPanel = document.getElementById('bios-panel');
+  private biosToggleBtn = document.getElementById('btn-bios-toggle') as HTMLButtonElement | null;
   private biosGrid = document.getElementById('bios-grid')!;
   private biosMultPill = document.getElementById('bios-mult-pill')!;
+  private menuInstallBtn = document.getElementById('btn-pwa-install') as HTMLButtonElement | null;
   private menuMuteBtn = document.getElementById('menu-mute-btn') as HTMLButtonElement;
   private menuMusicBtn = document.getElementById('menu-music-btn') as HTMLButtonElement;
   private menuResetBtn = document.getElementById('menu-reset-btn') as HTMLButtonElement;
@@ -50,6 +54,16 @@ export class MenuController {
 
     document.getElementById('menu-lab-btn')?.addEventListener('click', () => this.callbacks.onOpenLab());
     document.getElementById('menu-codex-btn')?.addEventListener('click', () => this.callbacks.onOpenCodex());
+    this.menuInstallBtn?.addEventListener('click', () => this.callbacks.onInstallApp());
+    this.biosToggleBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleBiosExpanded();
+    });
+    document.getElementById('bios-head')?.addEventListener('click', () => {
+      if (window.innerWidth <= 760 || window.innerHeight <= 540) {
+        this.toggleBiosExpanded();
+      }
+    });
     this.menuMuteBtn.addEventListener('click', () => this.callbacks.onToggleMute());
     this.menuMusicBtn.addEventListener('click', () => this.callbacks.onToggleMusic());
     this.menuResetBtn.addEventListener('click', () => this.handleResetTap());
@@ -133,6 +147,19 @@ export class MenuController {
 
   public updateMusicLabel(musicMuted: boolean): void {
     this.menuMusicBtn.textContent = musicMuted ? 'MUSIC: OFF' : 'MUSIC: ON';
+  }
+
+  public setInstallAvailable(available: boolean): void {
+    this.menuInstallBtn?.classList.toggle('hidden', !available);
+  }
+
+  private toggleBiosExpanded(): void {
+    if (!this.biosPanel) return;
+    const expanded = this.biosPanel.classList.toggle('bios-expanded');
+    if (this.biosToggleBtn) {
+      this.biosToggleBtn.setAttribute('aria-expanded', String(expanded));
+      this.biosToggleBtn.textContent = expanded ? 'HIDE ▴' : 'EXPAND ▾';
+    }
   }
 
   private renderBiosPanel(save: SaveData): void {

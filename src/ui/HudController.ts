@@ -168,13 +168,17 @@ export class HudController {
       btn.className = 'ability-btn';
       btn.style.setProperty('--ab-accent', ab.accentColor);
       btn.title = `${ab.name} (${ab.clkCost} CLK · ${ab.cooldown}s CD) — ${ab.description}`;
+      const shortAbName = ab.name
+        .replace('System ', '')
+        .replace('Turbo ', '')
+        .replace('Quarantine ', '');
       btn.innerHTML = `
         <div class="ab-cd-mask" style="transform: scaleY(0)"></div>
         <div class="ab-top">
           <span class="ab-status" data-ab-status>READY</span>
           <kbd>${ab.hotkey}</kbd>
         </div>
-        <div class="ab-name">${ab.name}</div>
+        <div class="ab-name">${shortAbName}</div>
         <div class="ab-cost" data-ab-cost>⚡ ${ab.clkCost}</div>
       `;
       btn.addEventListener('click', () => this.callbacks.onSelectAbility(ab.id));

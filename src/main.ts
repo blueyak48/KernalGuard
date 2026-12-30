@@ -8,6 +8,7 @@ import { resolveMusicCue } from './audio/MusicCueResolver';
 import { GameEngine } from './engine/GameEngine';
 import { dist } from './engine/PathUtils';
 import { isMapUnlocked, StorageManager } from './engine/Storage';
+import { PwaManager } from './pwa/PwaManager';
 import { GameRenderer } from './render/GameRenderer';
 import { CodexController } from './ui/CodexController';
 import { HudController } from './ui/HudController';
@@ -41,9 +42,23 @@ class KernelGuardApp {
   private lab: ResearchLabController;
   private draftModal: PatchDraftController;
   private tutorial: TutorialController;
+  private pwa: PwaManager;
 
   private gameScreen = document.getElementById('game-screen')!;
   private canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
+  private btnResetZoom = document.getElementById('btn-reset-zoom') as HTMLButtonElement | null;
+  private pwaUpdateToast = document.getElementById('pwa-update-toast');
+  private rotateOverlay = document.getElementById('rotate-overlay');
+  private portraitOverride = false;
+
+  private activeTouches = new Map<number, Vec2>();
+  private isPinching = false;
+  private lastPinchDist = 0;
+  private lastPinchMid: Vec2 | null = null;
+  private touchDragPointerId: number | null = null;
+  private touchDownPos: Vec2 | null = null;
+  private touchLastPos: Vec2 | null = null;
+  private touchDragged = false;
 
   private selectedTowerId: string | null = null;
   private buildTowerId: TowerTypeId | null = null;
@@ -144,6 +159,9 @@ class KernelGuardApp {
       onOpenCodex: () => this.openCodex(),
       onToggleMute: () => this.toggleMute(),
       onToggleMusic: () => this.toggleMusicMute(),
+      onInstallApp: () => {
+        void this.pwa.promptInstall();
+      },
       onResetProgress: () => this.resetAllProgress(),
       onRetryMap: () => this.launchMap(this.engine.map.id),
       onReturnToMenu: () => this.showMainMenu(false),
@@ -179,6 +197,32 @@ class KernelGuardApp {
       onVolumeChange: (v) => this.setVolume(v),
       onOpenCodex: () => this.openCodex(),
       onMenu: () => this.showMainMenu(true),
+    });
+
+    this.pwa = new PwaManager({
+      onInstallAvailabilityChange: (available) => {
+        this.menu.setInstallAvailable(available);
+      },
+      onUpdateReady: () => {
+        this.pwaUpdateToast?.classList.remove('hidden');
+      },
+    });
+    this.pwa.init();
+
+    document.getElementById('btn-pwa-reload')?.addEventListener('click', () => {
+      this.pwa.applyUpdate();
+    });
+    document.getElementById('btn-pwa-dismiss')?.addEventListener('click', () => {
+      this.pwaUpdateToast?.classList.add('hidden');
+    });
+    this.btnResetZoom?.addEventListener('click', () => {
+      this.renderer.resetCamera();
+      this.syncZoomUi();
+    });
+    document.getElementById('btn-rotate-dismiss')?.addEventListener('click', () => {
+      this.portraitOverride = true;
+      this.rotateOverlay?.classList.add('dismissed');
+      this.renderer.resize();
     });
 
     this.hud.syncAudioControls(saved.volume, saved.muted, saved.musicMuted);
@@ -319,8 +363,13 @@ class KernelGuardApp {
     );
     this.tutorial.startForRun(this.engine, save);
     this.isPostBossCelebration = false;
+    this.portraitOverride = false;
+    this.rotateOverlay?.classList.remove('dismissed');
+    void this.pwa.tryLockLandscape();
     this.syncMusic();
+    this.renderer.resetCamera();
     this.renderer.resize();
+    this.syncZoomUi();
   }
 
   private resumeSavedRun(): void {
@@ -343,8 +392,13 @@ class KernelGuardApp {
     this.engine.resumeRun(save.activeRun, buildResearchProfile(save.unlockedResearch, save.hardwareRanks));
     this.tutorial.startForRun(this.engine, save);
     this.isPostBossCelebration = false;
+    this.portraitOverride = false;
+    this.rotateOverlay?.classList.remove('dismissed');
+    void this.pwa.tryLockLandscape();
     this.syncMusic();
+    this.renderer.resetCamera();
     this.renderer.resize();
+    this.syncZoomUi();
   }
 
   private resetAllProgress(): void {
@@ -608,8 +662,154 @@ class KernelGuardApp {
     return best;
   }
 
+  private syncZoomUi(): void {
+    if (!this.btnResetZoom) return;
+    const z = this.renderer.getZoom();
+    const zoomed = z > 1.04;
+    this.btnResetZoom.classList.toggle('hidden', !zoomed);
+    if (zoomed) {
+      this.btnResetZoom.textContent = `🔍 ${z.toFixed(1)}× · RESET`;
+    }
+  }
+
+  private getPinchMetrics(): { dist: number; mid: Vec2 } | null {
+    const pts = Array.from(this.activeTouches.values());
+    if (pts.length < 2) return null;
+    const a = pts[0];
+    const b = pts[1];
+    return {
+      dist: Math.hypot(b.x - a.x, b.y - a.y),
+      mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+    };
+  }
+
+  private handleBoardTap(
+    clientX: number,
+    clientY: number,
+    hitRadius: number,
+    shiftHeld: boolean
+  ): void {
+    const boardPos = this.renderer.clientToBoard(clientX, clientY);
+    this.pointerBoardPos = boardPos;
+
+    if (this.targetingAbilityId) {
+      const abId = this.targetingAbilityId;
+      const ok = this.engine.triggerAbility(abId, boardPos);
+      if (!ok) {
+        const def = ABILITIES_BY_ID[abId];
+        this.hud.flashHint(`Insufficient CLK — ${def.name} requires ${def.clkCost} CLK`);
+      }
+      this.targetingAbilityId = null;
+      return;
+    }
+
+    const pad = this.findPadNear(boardPos, hitRadius);
+    if (!pad) {
+      this.selectedTowerId = null;
+      this.armedUnlockPadId = null;
+      return;
+    }
+
+    if (this.engine.isPadDisabled(pad.id)) {
+      this.armedUnlockPadId = null;
+      this.hud.flashHint(`⚠ Socket ${pad.label} shorted out by BIOS Dead Sockets modifier`);
+      return;
+    }
+
+    if (this.engine.isPadLocked(pad.id)) {
+      this.selectedTowerId = null;
+      const cost = this.engine.getNextPadUnlockCost();
+      if (this.engine.clk < cost) {
+        this.armedUnlockPadId = null;
+        const padModId = this.engine.getPadModifier(pad.id);
+        const bonusTxt = padModId ? ` (${PAD_MODIFIERS_BY_ID[padModId].label})` : '';
+        this.hud.flashHint(`🔒 Socket ${pad.label}${bonusTxt} sealed — needs ⚡ ${cost} CLK to power up`);
+        return;
+      }
+      if (this.armedUnlockPadId === pad.id) {
+        this.engine.unlockPad(pad.id);
+        this.armedUnlockPadId = null;
+      } else {
+        this.armedUnlockPadId = pad.id;
+      }
+      return;
+    }
+
+    this.armedUnlockPadId = null;
+
+    const existing = this.engine.getTowerAtPad(pad.id);
+    if (existing) {
+      this.buildTowerId = null;
+      this.selectedTowerId = this.selectedTowerId === existing.id ? null : existing.id;
+      if (this.selectedTowerId) this.tutorial.notifyTowerInspected();
+      return;
+    }
+
+    if (this.buildTowerId) {
+      const placed = this.engine.placeTower(pad.id, this.buildTowerId);
+      if (placed && !shiftHeld) {
+        this.buildTowerId = null;
+        this.selectedTowerId = placed.id;
+      } else if (!placed) {
+        this.hud.flashHint('Insufficient Clock Cycles (CLK) to mount this module');
+      }
+    } else {
+      const padModId = this.engine.getPadModifier(pad.id);
+      if (padModId) {
+        const mod = PAD_MODIFIERS_BY_ID[padModId];
+        this.hud.flashHint(`Socket ${pad.label} (${mod.label}) — tap a module below to mount`);
+      } else {
+        this.hud.flashHint(`Socket ${pad.label} ready — tap Firewall [1] below to mount`);
+      }
+    }
+  }
+
   private bindCanvasInput(): void {
     this.canvas.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') {
+        if (!this.activeTouches.has(e.pointerId)) return;
+        this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        if (this.activeTouches.size >= 2) {
+          const metrics = this.getPinchMetrics();
+          if (metrics) {
+            if (this.lastPinchDist > 12 && this.lastPinchMid) {
+              this.renderer.panBy(
+                metrics.mid.x - this.lastPinchMid.x,
+                metrics.mid.y - this.lastPinchMid.y
+              );
+              const nextZoom = this.renderer.getZoom() * (metrics.dist / this.lastPinchDist);
+              this.renderer.zoomAtClientPoint(nextZoom, metrics.mid.x, metrics.mid.y);
+              this.syncZoomUi();
+            }
+            this.lastPinchDist = metrics.dist;
+            this.lastPinchMid = metrics.mid;
+          }
+          return;
+        }
+
+        if (
+          this.touchDragPointerId === e.pointerId &&
+          this.touchDownPos &&
+          this.touchLastPos &&
+          this.renderer.getZoom() > 1.02
+        ) {
+          const moved = Math.hypot(
+            e.clientX - this.touchDownPos.x,
+            e.clientY - this.touchDownPos.y
+          );
+          if (moved > 10) {
+            this.touchDragged = true;
+            this.renderer.panBy(
+              e.clientX - this.touchLastPos.x,
+              e.clientY - this.touchLastPos.y
+            );
+          }
+          this.touchLastPos = { x: e.clientX, y: e.clientY };
+        }
+        return;
+      }
+
       if (this.engine.phase !== 'playing') return;
       const boardPos = this.renderer.clientToBoard(e.clientX, e.clientY);
       this.pointerBoardPos = boardPos;
@@ -621,7 +821,8 @@ class KernelGuardApp {
           : 'default';
     });
 
-    this.canvas.addEventListener('pointerleave', () => {
+    this.canvas.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'touch') return;
       this.pointerBoardPos = null;
       this.hoveredPad = null;
     });
@@ -633,84 +834,57 @@ class KernelGuardApp {
     });
 
     this.canvas.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || this.engine.phase !== 'playing') return;
-      this.audio.unlock();
-
-      const hitRadius = e.pointerType === 'touch' ? TOUCH_PAD_HIT_RADIUS : MOUSE_PAD_HIT_RADIUS;
-      const boardPos = this.renderer.clientToBoard(e.clientX, e.clientY);
-      this.pointerBoardPos = boardPos;
-
-      if (this.targetingAbilityId) {
-        const abId = this.targetingAbilityId;
-        const ok = this.engine.triggerAbility(abId, boardPos);
-        if (!ok) {
-          const def = ABILITIES_BY_ID[abId];
-          this.hud.flashHint(`Insufficient CLK — ${def.name} requires ${def.clkCost} CLK`);
-        }
-        this.targetingAbilityId = null;
-        return;
-      }
-
-      const pad = this.findPadNear(boardPos, hitRadius);
-      if (!pad) {
-        this.selectedTowerId = null;
-        this.armedUnlockPadId = null;
-        return;
-      }
-
-      if (this.engine.isPadDisabled(pad.id)) {
-        this.armedUnlockPadId = null;
-        this.hud.flashHint(`⚠ Socket ${pad.label} shorted out by BIOS Dead Sockets modifier`);
-        return;
-      }
-
-      if (this.engine.isPadLocked(pad.id)) {
-        this.selectedTowerId = null;
-        const cost = this.engine.getNextPadUnlockCost();
-        if (this.engine.clk < cost) {
-          this.armedUnlockPadId = null;
-          const padModId = this.engine.getPadModifier(pad.id);
-          const bonusTxt = padModId ? ` (${PAD_MODIFIERS_BY_ID[padModId].label})` : '';
-          this.hud.flashHint(`🔒 Socket ${pad.label}${bonusTxt} sealed — needs ⚡ ${cost} CLK to power up`);
+      if (e.pointerType === 'touch') {
+        this.audio.unlock();
+        this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this.activeTouches.size >= 2) {
+          this.isPinching = true;
+          this.touchDragged = true;
+          const metrics = this.getPinchMetrics();
+          this.lastPinchDist = metrics?.dist ?? 0;
+          this.lastPinchMid = metrics?.mid ?? null;
           return;
         }
-        if (this.armedUnlockPadId === pad.id) {
-          this.engine.unlockPad(pad.id);
-          this.armedUnlockPadId = null;
-        } else {
-          this.armedUnlockPadId = pad.id;
-        }
+        this.touchDragPointerId = e.pointerId;
+        this.touchDownPos = { x: e.clientX, y: e.clientY };
+        this.touchLastPos = { x: e.clientX, y: e.clientY };
+        this.touchDragged = false;
+        this.isPinching = false;
         return;
       }
 
-      this.armedUnlockPadId = null;
-
-      const existing = this.engine.getTowerAtPad(pad.id);
-      if (existing) {
-        this.buildTowerId = null;
-        this.selectedTowerId = this.selectedTowerId === existing.id ? null : existing.id;
-        if (this.selectedTowerId) this.tutorial.notifyTowerInspected();
-        return;
-      }
-
-      if (this.buildTowerId) {
-        const placed = this.engine.placeTower(pad.id, this.buildTowerId);
-        if (placed && !e.shiftKey) {
-          this.buildTowerId = null;
-          this.selectedTowerId = placed.id;
-        } else if (!placed) {
-          this.hud.flashHint('Insufficient Clock Cycles (CLK) to mount this module');
-        }
-      } else {
-        const padModId = this.engine.getPadModifier(pad.id);
-        if (padModId) {
-          const mod = PAD_MODIFIERS_BY_ID[padModId];
-          this.hud.flashHint(`Socket ${pad.label} (${mod.label}) — tap a module below to mount`);
-        } else {
-          this.hud.flashHint(`Socket ${pad.label} ready — tap Firewall [1] below to mount`);
-        }
-      }
+      if (e.button !== 0 || this.engine.phase !== 'playing') return;
+      this.audio.unlock();
+      this.handleBoardTap(e.clientX, e.clientY, MOUSE_PAD_HIT_RADIUS, e.shiftKey);
     });
+
+    const handleTouchEnd = (e: PointerEvent, cancelled: boolean) => {
+      if (e.pointerType !== 'touch') return;
+      const wasSingleTap =
+        !cancelled &&
+        !this.isPinching &&
+        !this.touchDragged &&
+        this.touchDragPointerId === e.pointerId;
+
+      this.activeTouches.delete(e.pointerId);
+      if (this.activeTouches.size < 2) {
+        this.lastPinchDist = 0;
+        this.lastPinchMid = null;
+      }
+      if (this.activeTouches.size === 0) {
+        this.isPinching = false;
+        this.touchDragPointerId = null;
+        this.touchDownPos = null;
+        this.touchLastPos = null;
+        this.touchDragged = false;
+      }
+
+      if (!wasSingleTap || this.engine.phase !== 'playing') return;
+      this.handleBoardTap(e.clientX, e.clientY, TOUCH_PAD_HIT_RADIUS, false);
+    };
+
+    this.canvas.addEventListener('pointerup', (e) => handleTouchEnd(e, false));
+    this.canvas.addEventListener('pointercancel', (e) => handleTouchEnd(e, true));
   }
 
   private bindKeyboard(): void {
@@ -802,7 +976,18 @@ class KernelGuardApp {
       const ro = new ResizeObserver(() => this.renderer.resize());
       ro.observe(stageWrap);
     }
+    const handleOrientationOrViewport = () => {
+      if (window.innerWidth > window.innerHeight && this.portraitOverride) {
+        this.portraitOverride = false;
+        this.rotateOverlay?.classList.remove('dismissed');
+      }
+      this.renderer.resetCamera();
+      this.renderer.resize();
+      this.syncZoomUi();
+    };
     window.addEventListener('resize', () => this.renderer.resize());
+    window.addEventListener('orientationchange', handleOrientationOrViewport);
+    window.visualViewport?.addEventListener('resize', () => this.renderer.resize());
   }
 
   private frame(now: number): void {
