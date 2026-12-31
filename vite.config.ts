@@ -5,8 +5,9 @@ function buildServiceWorkerSource(version: string, precacheUrls: string[]): stri
   const serializedList = JSON.stringify(precacheUrls, null, 2);
   return `/* Auto-generated Kernel Guard PWA Service Worker (${version}) */
 const SHELL_CACHE = 'kernel-guard-shell-${version}';
-const AUDIO_CACHE = 'kernel-guard-audio-v1';
+const AUDIO_CACHE = 'kernel-guard-audio-v2';
 const PRECACHE_URLS = ${serializedList};
+const audioCacheInFlight = new Set();
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -21,7 +22,11 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k.startsWith('kernel-guard-shell-') && k !== SHELL_CACHE)
+            .filter(
+              (k) =>
+                (k.startsWith('kernel-guard-shell-') && k !== SHELL_CACHE) ||
+                (k.startsWith('kernel-guard-audio-') && k !== AUDIO_CACHE)
+            )
             .map((k) => caches.delete(k))
         )
       )
@@ -77,17 +82,23 @@ async function respondWithRangeFromCache(request, cachedResponse) {
 
 async function handleAudioRequest(request, event) {
   const cache = await caches.open(AUDIO_CACHE);
-  const canonicalReq = new Request(request.url, { method: 'GET' });
+  const canonicalUrl = request.url;
+  const canonicalReq = new Request(canonicalUrl, { method: 'GET' });
   const cached = await cache.match(canonicalReq);
-  if (cached) {
-    return respondWithRangeFromCache(request, cached);
+  if (cached && cached.status === 200) {
+    try {
+      return await respondWithRangeFromCache(request, cached);
+    } catch {
+      // Fall through to live network if cached slicing ever fails
+    }
   }
 
   const networkResponse = await fetch(request);
-  if (networkResponse.status === 200) {
-    event.waitUntil(cache.put(canonicalReq, networkResponse.clone()));
-  } else if (networkResponse.status === 206) {
-    // Lazily populate full 200 audio entry in background for future offline Range playback
+  if (networkResponse.ok && networkResponse.status === 200) {
+    event.waitUntil(cache.put(canonicalReq, networkResponse.clone()).catch(() => undefined));
+  } else if (networkResponse.status === 206 && !audioCacheInFlight.has(canonicalUrl)) {
+    // Deduplicated single background fetch to cache full 200 audio entry for future offline playback
+    audioCacheInFlight.add(canonicalUrl);
     event.waitUntil(
       fetch(canonicalReq)
         .then((fullRes) => {
@@ -96,6 +107,9 @@ async function handleAudioRequest(request, event) {
           }
         })
         .catch(() => undefined)
+        .finally(() => {
+          audioCacheInFlight.delete(canonicalUrl);
+        })
     );
   }
   return networkResponse;

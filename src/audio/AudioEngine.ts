@@ -4,22 +4,23 @@ import { MUSIC_TRACKS, type MusicCueDecision, type MusicTrackId } from './MusicC
 interface TrackChannel {
   id: MusicTrackId;
   audio: HTMLAudioElement;
-  gain: GainNode | null;
-  source: MediaElementAudioSourceNode | null;
-  usingWebAudio: boolean;
   finished: boolean;
-  pauseTimer: number | null;
+  needsReload: boolean;
   fadeVolume: number;
+  fadeStart: number;
+  fadeTarget: number;
+  fadeStartTime: number;
+  fadeDurationMs: number;
+  pauseAtZero: boolean;
 }
 
 const SFX_BUS_LEVEL = 0.42;
-const MUSIC_BUS_LEVEL = 0.24;
+const MUSIC_BUS_LEVEL = 0.45;
 const MUSIC_DUCK_FACTOR = 0.45;
 
 export class AudioEngine {
   private ctx: AudioContext | null = null;
   private sfxGain: GainNode | null = null;
-  private musicBusGain: GainNode | null = null;
   private volume = 0.65;
   private muted = false;
   private musicMuted = false;
@@ -33,6 +34,7 @@ export class AudioEngine {
   private autoplayListenersBound = false;
   private unlockHandler: (() => void) | null = null;
   private visibilityListenerBound = false;
+  private fadeRafId: number | null = null;
 
   public configure(volume: number, muted: boolean, musicMuted?: boolean): void {
     this.volume = Math.max(0, Math.min(1, volume));
@@ -41,21 +43,20 @@ export class AudioEngine {
       this.musicMuted = musicMuted;
     }
     this.syncGain();
-    this.syncFallbackVolumes();
+    this.syncAllChannelVolumes();
 
     if (this.muted || this.musicMuted) {
       for (const ch of this.channels.values()) {
-        this.clearPauseTimer(ch);
-        if (ch.gain && this.ctx) {
-          const now = this.ctx.currentTime;
-          ch.gain.gain.cancelScheduledValues(now);
-          ch.gain.gain.setValueAtTime(0, now);
-        }
         ch.fadeVolume = 0;
+        ch.fadeTarget = 0;
+        ch.fadeDurationMs = 0;
+        ch.pauseAtZero = false;
+        this.applyChannelVolume(ch);
         if (!ch.audio.paused) {
           ch.audio.pause();
         }
       }
+      this.stopFadeLoop();
     } else if (!this.tabHidden && this.currentCue) {
       this.ensureCurrentChannelPlaying();
     }
@@ -76,8 +77,7 @@ export class AudioEngine {
   public setMusicDucked(ducked: boolean): void {
     if (this.musicDucked === ducked) return;
     this.musicDucked = ducked;
-    this.syncGain();
-    this.syncFallbackVolumes();
+    this.syncAllChannelVolumes();
   }
 
   public setOnTrackEnded(cb: (trackId: MusicTrackId) => void): void {
@@ -93,7 +93,6 @@ export class AudioEngine {
         this.tabHidden = document.hidden;
         if (this.tabHidden) {
           for (const ch of this.channels.values()) {
-            this.clearPauseTimer(ch);
             if (!ch.audio.paused) {
               ch.audio.pause();
             }
@@ -109,26 +108,20 @@ export class AudioEngine {
 
     const onGesture = (): void => {
       this.unlock();
-      if (this.ctx?.state === 'running') {
-        if (!this.muted && !this.musicMuted && !this.tabHidden && this.currentCue) {
-          const ch = this.channels.get(this.currentCue.trackId);
-          if (ch && (!ch.audio.paused || ch.finished)) {
-            this.removeAutoplayListeners();
-          }
-        } else {
-          this.removeAutoplayListeners();
-        }
-      }
     };
 
     this.unlockHandler = onGesture;
     window.addEventListener('pointerdown', onGesture, { capture: true });
+    window.addEventListener('click', onGesture, { capture: true });
+    window.addEventListener('touchend', onGesture, { capture: true });
     window.addEventListener('keydown', onGesture, { capture: true });
   }
 
   private removeAutoplayListeners(): void {
     if (!this.autoplayListenersBound || !this.unlockHandler || typeof window === 'undefined') return;
     window.removeEventListener('pointerdown', this.unlockHandler, { capture: true });
+    window.removeEventListener('click', this.unlockHandler, { capture: true });
+    window.removeEventListener('touchend', this.unlockHandler, { capture: true });
     window.removeEventListener('keydown', this.unlockHandler, { capture: true });
     this.autoplayListenersBound = false;
     this.unlockHandler = null;
@@ -144,9 +137,6 @@ export class AudioEngine {
         this.ctx = new AudioCtx();
         this.sfxGain = this.ctx.createGain();
         this.sfxGain.connect(this.ctx.destination);
-
-        this.musicBusGain = this.ctx.createGain();
-        this.musicBusGain.connect(this.ctx.destination);
         this.syncGain();
       }
     }
@@ -164,65 +154,59 @@ export class AudioEngine {
   }
 
   private syncGain(): void {
-    if (!this.ctx) return;
-    if (this.sfxGain) {
-      const sfxTarget = this.muted ? 0 : this.volume * SFX_BUS_LEVEL;
-      this.sfxGain.gain.setTargetAtTime(sfxTarget, this.ctx.currentTime, 0.02);
-    }
-    if (this.musicBusGain) {
-      const musicTarget = this.getMusicBusTarget();
-      this.musicBusGain.gain.setTargetAtTime(musicTarget, this.ctx.currentTime, 0.08);
+    if (!this.ctx || !this.sfxGain) return;
+    const sfxTarget = this.muted ? 0 : this.volume * SFX_BUS_LEVEL;
+    this.sfxGain.gain.setTargetAtTime(sfxTarget, this.ctx.currentTime, 0.02);
+  }
+
+  private applyChannelVolume(ch: TrackChannel): void {
+    const isSilent = this.muted || this.musicMuted;
+    ch.audio.muted = isSilent;
+    const target = isSilent ? 0 : this.getMusicBusTarget() * ch.fadeVolume;
+    try {
+      ch.audio.volume = Math.max(0, Math.min(1, target));
+    } catch {
+      // iOS Safari treats HTMLAudioElement.volume as read-only; audio.muted handles muting cleanly
     }
   }
 
-  private syncFallbackVolumes(): void {
-    const busVol = this.getMusicBusTarget();
+  private syncAllChannelVolumes(): void {
     for (const ch of this.channels.values()) {
-      if (!ch.usingWebAudio) {
-        ch.audio.volume = Math.max(0, Math.min(1, busVol * ch.fadeVolume));
-      }
+      this.applyChannelVolume(ch);
     }
   }
 
   private getTrackUrl(file: string): string {
     const rawBase =
-      (typeof import.meta !== 'undefined' && (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL) ||
+      (typeof import.meta !== 'undefined' &&
+        (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL) ||
       './';
     const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
     return `${base}audio/music/${file}`;
   }
 
-  private clearPauseTimer(ch: TrackChannel): void {
-    if (ch.pauseTimer !== null) {
-      if (typeof window !== 'undefined') {
-        window.clearTimeout(ch.pauseTimer);
-      }
-      ch.pauseTimer = null;
-    }
-  }
-
   private getOrCreateChannel(trackId: MusicTrackId): TrackChannel | null {
     const existing = this.channels.get(trackId);
-    if (existing) {
-      this.tryAttachWebAudio(existing);
-      return existing;
-    }
+    if (existing) return existing;
     if (typeof Audio === 'undefined') return null;
 
     const cfg = MUSIC_TRACKS[trackId];
     const audio = new Audio(this.getTrackUrl(cfg.file));
     audio.loop = cfg.loop;
-    audio.preload = 'auto';
+    audio.preload = 'metadata';
+    (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
 
     const channel: TrackChannel = {
       id: trackId,
       audio,
-      gain: null,
-      source: null,
-      usingWebAudio: false,
       finished: false,
-      pauseTimer: null,
+      needsReload: false,
       fadeVolume: 0,
+      fadeStart: 0,
+      fadeTarget: 0,
+      fadeStartTime: 0,
+      fadeDurationMs: 0,
+      pauseAtZero: false,
     };
 
     audio.addEventListener('ended', () => {
@@ -237,41 +221,109 @@ export class AudioEngine {
       }
     });
 
+    audio.addEventListener('error', () => {
+      channel.needsReload = true;
+      this.bindAutoplayUnlock();
+    });
+
+    this.applyChannelVolume(channel);
     this.channels.set(trackId, channel);
-    this.tryAttachWebAudio(channel);
     return channel;
   }
 
-  private tryAttachWebAudio(channel: TrackChannel): void {
-    if (channel.usingWebAudio || !this.ctx || !this.musicBusGain) return;
-    try {
-      const source = this.ctx.createMediaElementSource(channel.audio);
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(channel.fadeVolume, this.ctx.currentTime);
-      source.connect(gain);
-      gain.connect(this.musicBusGain);
-      channel.source = source;
-      channel.gain = gain;
-      channel.usingWebAudio = true;
-      channel.audio.volume = 1;
-    } catch {
-      channel.usingWebAudio = false;
-      channel.audio.volume = Math.max(0, Math.min(1, this.getMusicBusTarget() * channel.fadeVolume));
+  private startFadeLoop(): void {
+    if (this.fadeRafId !== null || typeof requestAnimationFrame === 'undefined') return;
+    const tick = (now: number) => {
+      let anyActive = false;
+      for (const ch of this.channels.values()) {
+        if (ch.fadeDurationMs <= 0) continue;
+        const elapsed = Math.max(0, now - ch.fadeStartTime);
+        const t = Math.min(1, elapsed / ch.fadeDurationMs);
+        ch.fadeVolume = ch.fadeStart + (ch.fadeTarget - ch.fadeStart) * t;
+        this.applyChannelVolume(ch);
+
+        if (t >= 1) {
+          ch.fadeVolume = ch.fadeTarget;
+          ch.fadeDurationMs = 0;
+          if (ch.pauseAtZero && ch.fadeTarget <= 0.001) {
+            ch.pauseAtZero = false;
+            if (this.currentCue?.trackId !== ch.id && !ch.audio.paused) {
+              ch.audio.pause();
+            }
+          }
+        } else {
+          anyActive = true;
+        }
+      }
+
+      if (anyActive) {
+        this.fadeRafId = requestAnimationFrame(tick);
+      } else {
+        this.fadeRafId = null;
+      }
+    };
+    this.fadeRafId = requestAnimationFrame(tick);
+  }
+
+  private stopFadeLoop(): void {
+    if (this.fadeRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(this.fadeRafId);
+      this.fadeRafId = null;
     }
   }
 
-  private fadeChannelTo(channel: TrackChannel, targetGain: number, fadeSec: number): void {
-    const safeFade = Math.max(0.02, fadeSec);
-    if (channel.gain && this.ctx) {
-      const now = this.ctx.currentTime;
-      const currentVal = channel.gain.gain.value;
-      channel.gain.gain.cancelScheduledValues(now);
-      channel.gain.gain.setValueAtTime(currentVal, now);
-      channel.gain.gain.linearRampToValueAtTime(targetGain, now + safeFade);
+  private fadeChannelTo(
+    channel: TrackChannel,
+    targetGain: number,
+    fadeSec: number,
+    pauseAtZero = false
+  ): void {
+    const durationMs = Math.max(0, Math.round(fadeSec * 1000));
+    if (durationMs <= 20 || typeof requestAnimationFrame === 'undefined' || typeof performance === 'undefined') {
+      channel.fadeVolume = targetGain;
+      channel.fadeStart = targetGain;
+      channel.fadeTarget = targetGain;
+      channel.fadeDurationMs = 0;
+      channel.pauseAtZero = false;
+      this.applyChannelVolume(channel);
+      if (pauseAtZero && targetGain <= 0.001 && !channel.audio.paused) {
+        channel.audio.pause();
+      }
+      return;
     }
-    channel.fadeVolume = targetGain;
-    if (!channel.usingWebAudio) {
-      channel.audio.volume = Math.max(0, Math.min(1, this.getMusicBusTarget() * targetGain));
+
+    channel.fadeStart = channel.fadeVolume;
+    channel.fadeTarget = targetGain;
+    channel.fadeStartTime = performance.now();
+    channel.fadeDurationMs = durationMs;
+    channel.pauseAtZero = pauseAtZero;
+    this.applyChannelVolume(channel);
+    this.startFadeLoop();
+  }
+
+  private tryPlayChannel(ch: TrackChannel): void {
+    if (ch.needsReload) {
+      ch.needsReload = false;
+      try {
+        ch.audio.load();
+      } catch {
+        // Ignore load errors
+      }
+    }
+
+    if (!ch.audio.paused) return;
+    const playPromise = ch.audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      void playPromise
+        .then(() => {
+          if (this.ctx?.state === 'running' && this.currentCue?.trackId === ch.id) {
+            this.removeAutoplayListeners();
+          }
+        })
+        .catch(() => {
+          // Re-arm gesture unlock so the next user tap starts playback cleanly
+          this.bindAutoplayUnlock();
+        });
     }
   }
 
@@ -281,52 +333,36 @@ export class AudioEngine {
     const ch = this.getOrCreateChannel(cfg.id);
     if (!ch || ch.finished) return;
 
-    this.clearPauseTimer(ch);
-    this.fadeChannelTo(ch, cfg.trimGain, 0.35);
-    if (ch.audio.paused) {
-      const playPromise = ch.audio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        void playPromise
-          .then(() => {
-            if (this.ctx?.state === 'running') {
-              this.removeAutoplayListeners();
-            }
-          })
-          .catch(() => {});
-      }
+    // Fade cleanly in if paused or quiet
+    if (ch.audio.paused && ch.fadeVolume < 0.05) {
+      ch.fadeVolume = Math.min(0.25, cfg.trimGain);
     }
+    this.fadeChannelTo(ch, cfg.trimGain, 0.35, false);
+    this.tryPlayChannel(ch);
   }
 
   public setMusicCue(cue: MusicCueDecision, forceRestart = false): void {
     if (this.currentCue?.trackId === cue.trackId && !forceRestart) {
       this.currentCue = cue;
+      if (!this.muted && !this.musicMuted && !this.tabHidden) {
+        this.ensureCurrentChannelPlaying();
+      }
       return;
     }
 
     const incomingCfg = MUSIC_TRACKS[cue.trackId];
     this.currentCue = cue;
 
-    // Fade out all other playing/scheduled channels
+    // Fade out all other playing/active channels
     for (const ch of this.channels.values()) {
       if (ch.id === cue.trackId) continue;
-      this.clearPauseTimer(ch);
       if (!ch.audio.paused || ch.fadeVolume > 0) {
-        this.fadeChannelTo(ch, 0, cue.fadeSec);
-        if (typeof window !== 'undefined') {
-          ch.pauseTimer = window.setTimeout(() => {
-            ch.pauseTimer = null;
-            if (this.currentCue?.trackId !== ch.id && !ch.audio.paused) {
-              ch.audio.pause();
-            }
-          }, Math.round(cue.fadeSec * 1000) + 60);
-        }
+        this.fadeChannelTo(ch, 0, cue.fadeSec, true);
       }
     }
 
     const incoming = this.getOrCreateChannel(cue.trackId);
     if (!incoming) return;
-
-    this.clearPauseTimer(incoming);
 
     if (cue.restartOnEnter || forceRestart || incoming.finished) {
       try {
@@ -338,30 +374,17 @@ export class AudioEngine {
     }
 
     if (this.muted || this.musicMuted || this.tabHidden) {
-      this.fadeChannelTo(incoming, 0, 0.05);
+      this.fadeChannelTo(incoming, 0, 0.02, true);
       return;
     }
 
-    if (incoming.gain && this.ctx && incoming.audio.paused) {
-      const now = this.ctx.currentTime;
-      incoming.gain.gain.cancelScheduledValues(now);
-      incoming.gain.gain.setValueAtTime(0, now);
-    }
-
-    this.fadeChannelTo(incoming, incomingCfg.trimGain, cue.fadeSec);
-
     if (incoming.audio.paused) {
-      const playPromise = incoming.audio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        void playPromise
-          .then(() => {
-            if (this.ctx?.state === 'running') {
-              this.removeAutoplayListeners();
-            }
-          })
-          .catch(() => {});
-      }
+      incoming.fadeVolume = 0;
+      this.applyChannelVolume(incoming);
     }
+
+    this.fadeChannelTo(incoming, incomingCfg.trimGain, cue.fadeSec, false);
+    this.tryPlayChannel(incoming);
   }
 
   private throttle(key: string, minIntervalMs: number): boolean {

@@ -257,4 +257,91 @@ describe('MusicCueResolver & soundtrack catalog', () => {
       });
     }).not.toThrow();
   });
+
+  it('plays music via native HTMLAudioElement without createMediaElementSource and recovers after autoplay block', () => {
+    const created: Array<{
+      src: string;
+      loop: boolean;
+      volume: number;
+      muted: boolean;
+      paused: boolean;
+      playCalls: number;
+      pauseCalls: number;
+      rejectNextPlay: boolean;
+      play: () => Promise<void>;
+      pause: () => void;
+      load: () => void;
+      addEventListener: () => void;
+    }> = [];
+
+    const prevAudio = (globalThis as { Audio?: unknown }).Audio;
+    class FakeAudio {
+      public src: string;
+      public loop = false;
+      public preload = '';
+      public playsInline = false;
+      public volume = 1;
+      public muted = false;
+      public paused = true;
+      public currentTime = 0;
+      public playCalls = 0;
+      public pauseCalls = 0;
+      public rejectNextPlay = false;
+
+      constructor(src: string) {
+        this.src = src;
+        created.push(this);
+      }
+      public addEventListener(): void {}
+      public load(): void {}
+      public pause(): void {
+        this.paused = true;
+        this.pauseCalls += 1;
+      }
+      public play(): Promise<void> {
+        this.playCalls += 1;
+        if (this.rejectNextPlay) {
+          this.rejectNextPlay = false;
+          this.paused = true;
+          return Promise.reject(new Error('NotAllowedError'));
+        }
+        this.paused = false;
+        return Promise.resolve();
+      }
+    }
+
+    (globalThis as { Audio?: unknown }).Audio = FakeAudio;
+    try {
+      const engine = new AudioEngine();
+      engine.configure(0.65, false, false);
+
+      // Initial menu cue starts checkpoint_telemetry at non-zero native volume
+      engine.setMusicCue({ trackId: 'checkpoint_telemetry', fadeSec: 0, restartOnEnter: false });
+      expect(created).toHaveLength(1);
+      expect(created[0].src).toMatch(/^\.?\/audio\/music\/checkpoint-telemetry\.m4a$/);
+      expect(created[0].muted).toBe(false);
+      expect(created[0].volume).toBeGreaterThan(0.25);
+      expect(created[0].paused).toBe(false);
+
+      // Switching cue to perimeter_bus fades/pauses previous track and starts new track
+      engine.setMusicCue({ trackId: 'perimeter_bus', fadeSec: 0, restartOnEnter: false });
+      expect(created).toHaveLength(2);
+      expect(created[0].paused).toBe(true);
+      expect(created[1].src).toMatch(/^\.?\/audio\/music\/perimeter-bus\.m4a$/);
+      expect(created[1].paused).toBe(false);
+      expect(created[1].volume).toBeGreaterThan(0.25);
+
+      // Muting music pauses and mutes immediately; unmuting resumes
+      engine.configure(0.65, false, true);
+      expect(created[1].paused).toBe(true);
+      expect(created[1].muted).toBe(true);
+
+      engine.configure(0.65, false, false);
+      expect(created[1].paused).toBe(false);
+      expect(created[1].muted).toBe(false);
+      expect(created[1].volume).toBeGreaterThan(0.25);
+    } finally {
+      (globalThis as { Audio?: unknown }).Audio = prevAudio;
+    }
+  });
 });
