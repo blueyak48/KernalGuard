@@ -1,26 +1,27 @@
 import type { GameEvent } from '../types/game';
 import { MUSIC_TRACKS, type MusicCueDecision, type MusicTrackId } from './MusicCueResolver';
 
-interface TrackChannel {
+interface ActiveVoice {
   id: MusicTrackId;
-  audio: HTMLAudioElement;
-  finished: boolean;
-  needsReload: boolean;
-  fadeVolume: number;
-  fadeStart: number;
-  fadeTarget: number;
-  fadeStartTime: number;
-  fadeDurationMs: number;
-  pauseAtZero: boolean;
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  duration: number;
+  loop: boolean;
+  startOffset: number;
+  startedAtCtxTime: number;
+  stopping: boolean;
+  stopTimer: number | null;
 }
 
 const SFX_BUS_LEVEL = 0.42;
-const MUSIC_BUS_LEVEL = 0.45;
+const MUSIC_BUS_LEVEL = 0.42;
 const MUSIC_DUCK_FACTOR = 0.45;
+const MAX_DECODED_BUFFERS = 3;
 
 export class AudioEngine {
   private ctx: AudioContext | null = null;
   private sfxGain: GainNode | null = null;
+  private musicBusGain: GainNode | null = null;
   private volume = 0.65;
   private muted = false;
   private musicMuted = false;
@@ -29,12 +30,16 @@ export class AudioEngine {
   private lastPlayed = new Map<string, number>();
 
   private currentCue: MusicCueDecision | null = null;
-  private channels = new Map<MusicTrackId, TrackChannel>();
+  private activeVoices = new Map<MusicTrackId, ActiveVoice>();
+  private decodedBuffers = new Map<MusicTrackId, AudioBuffer>();
+  private pendingDecodes = new Map<MusicTrackId, Promise<AudioBuffer | null>>();
+  private trackOffsets = new Map<MusicTrackId, number>();
+  private finishedTracks = new Set<MusicTrackId>();
+
   private onTrackEndedCallback: ((trackId: MusicTrackId) => void) | null = null;
   private autoplayListenersBound = false;
   private unlockHandler: (() => void) | null = null;
   private visibilityListenerBound = false;
-  private fadeRafId: number | null = null;
 
   public configure(volume: number, muted: boolean, musicMuted?: boolean): void {
     this.volume = Math.max(0, Math.min(1, volume));
@@ -43,22 +48,11 @@ export class AudioEngine {
       this.musicMuted = musicMuted;
     }
     this.syncGain();
-    this.syncAllChannelVolumes();
 
     if (this.muted || this.musicMuted) {
-      for (const ch of this.channels.values()) {
-        ch.fadeVolume = 0;
-        ch.fadeTarget = 0;
-        ch.fadeDurationMs = 0;
-        ch.pauseAtZero = false;
-        this.applyChannelVolume(ch);
-        if (!ch.audio.paused) {
-          ch.audio.pause();
-        }
-      }
-      this.stopFadeLoop();
+      this.stopAllMusicVoices(0.02, true);
     } else if (!this.tabHidden && this.currentCue) {
-      this.ensureCurrentChannelPlaying();
+      this.ensureCurrentTrackPlaying(0.35);
     }
   }
 
@@ -77,7 +71,7 @@ export class AudioEngine {
   public setMusicDucked(ducked: boolean): void {
     if (this.musicDucked === ducked) return;
     this.musicDucked = ducked;
-    this.syncAllChannelVolumes();
+    this.syncGain();
   }
 
   public setOnTrackEnded(cb: (trackId: MusicTrackId) => void): void {
@@ -92,13 +86,23 @@ export class AudioEngine {
       document.addEventListener('visibilitychange', () => {
         this.tabHidden = document.hidden;
         if (this.tabHidden) {
-          for (const ch of this.channels.values()) {
-            if (!ch.audio.paused) {
-              ch.audio.pause();
-            }
+          this.stopAllMusicVoices(0.02, true);
+          if (this.ctx && this.ctx.state === 'running') {
+            void this.ctx.suspend().catch(() => undefined);
           }
-        } else if (!this.muted && !this.musicMuted && this.currentCue) {
-          this.ensureCurrentChannelPlaying();
+        } else {
+          if (this.ctx && this.ctx.state === 'suspended') {
+            void this.ctx
+              .resume()
+              .then(() => {
+                if (!this.muted && !this.musicMuted && !this.tabHidden && this.currentCue) {
+                  this.ensureCurrentTrackPlaying(0.35);
+                }
+              })
+              .catch(() => undefined);
+          } else if (!this.muted && !this.musicMuted && this.currentCue) {
+            this.ensureCurrentTrackPlaying(0.35);
+          }
         }
       });
     }
@@ -127,24 +131,60 @@ export class AudioEngine {
     this.unlockHandler = null;
   }
 
+  private ensureAudioContext(): AudioContext | null {
+    if (this.ctx) return this.ctx;
+    if (typeof window === 'undefined') return null;
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    const ctx = new AudioCtx();
+    this.ctx = ctx;
+
+    // Route SFX through its own gentle limiter so dense combat bursts never clip or duck the music bus
+    this.sfxGain = ctx.createGain();
+    if (typeof ctx.createDynamicsCompressor === 'function') {
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.setValueAtTime(-10, ctx.currentTime);
+      limiter.knee.setValueAtTime(12, ctx.currentTime);
+      limiter.ratio.setValueAtTime(6, ctx.currentTime);
+      limiter.attack.setValueAtTime(0.003, ctx.currentTime);
+      limiter.release.setValueAtTime(0.12, ctx.currentTime);
+      this.sfxGain.connect(limiter);
+      limiter.connect(ctx.destination);
+    } else {
+      this.sfxGain.connect(ctx.destination);
+    }
+
+    // Parallel music bus mixed cleanly inside the exact same OS audio stream
+    this.musicBusGain = ctx.createGain();
+    this.musicBusGain.connect(ctx.destination);
+    this.syncGain();
+    return ctx;
+  }
+
   public unlock(): void {
-    if (typeof window === 'undefined') return;
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        this.ctx = new AudioCtx();
-        this.sfxGain = this.ctx.createGain();
-        this.sfxGain.connect(this.ctx.destination);
-        this.syncGain();
+    const ctx = this.ensureAudioContext();
+    if (!ctx) return;
+
+    const kickMusic = () => {
+      if (ctx.state === 'running') {
+        this.removeAutoplayListeners();
+        if (this.currentCue && !this.muted && !this.musicMuted && !this.tabHidden) {
+          this.ensureCurrentTrackPlaying(0.35);
+        }
       }
-    }
-    if (this.ctx && this.ctx.state === 'suspended') {
-      void this.ctx.resume();
-    }
-    if (this.currentCue && !this.muted && !this.musicMuted && !this.tabHidden) {
-      this.ensureCurrentChannelPlaying();
+    };
+
+    if (ctx.state === 'suspended') {
+      const resumePromise = ctx.resume();
+      if (resumePromise && typeof resumePromise.then === 'function') {
+        void resumePromise.then(kickMusic).catch(() => undefined);
+      }
+    } else {
+      kickMusic();
     }
   }
 
@@ -154,25 +194,15 @@ export class AudioEngine {
   }
 
   private syncGain(): void {
-    if (!this.ctx || !this.sfxGain) return;
-    const sfxTarget = this.muted ? 0 : this.volume * SFX_BUS_LEVEL;
-    this.sfxGain.gain.setTargetAtTime(sfxTarget, this.ctx.currentTime, 0.02);
-  }
-
-  private applyChannelVolume(ch: TrackChannel): void {
-    const isSilent = this.muted || this.musicMuted;
-    ch.audio.muted = isSilent;
-    const target = isSilent ? 0 : this.getMusicBusTarget() * ch.fadeVolume;
-    try {
-      ch.audio.volume = Math.max(0, Math.min(1, target));
-    } catch {
-      // iOS Safari treats HTMLAudioElement.volume as read-only; audio.muted handles muting cleanly
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (this.sfxGain) {
+      const sfxTarget = this.muted ? 0 : this.volume * SFX_BUS_LEVEL;
+      this.sfxGain.gain.setTargetAtTime(sfxTarget, now, 0.02);
     }
-  }
-
-  private syncAllChannelVolumes(): void {
-    for (const ch of this.channels.values()) {
-      this.applyChannelVolume(ch);
+    if (this.musicBusGain) {
+      const musicTarget = this.getMusicBusTarget();
+      this.musicBusGain.gain.setTargetAtTime(musicTarget, now, 0.06);
     }
   }
 
@@ -185,206 +215,253 @@ export class AudioEngine {
     return `${base}audio/music/${file}`;
   }
 
-  private getOrCreateChannel(trackId: MusicTrackId): TrackChannel | null {
-    const existing = this.channels.get(trackId);
-    if (existing) return existing;
-    if (typeof Audio === 'undefined') return null;
+  private touchDecodedBuffer(trackId: MusicTrackId, buffer: AudioBuffer): void {
+    this.decodedBuffers.delete(trackId);
+    this.decodedBuffers.set(trackId, buffer);
+
+    // Keep mobile RAM lean by retaining only the most recent active/fading decoded buffers
+    while (this.decodedBuffers.size > MAX_DECODED_BUFFERS) {
+      const oldest = Array.from(this.decodedBuffers.keys()).find(
+        (id) => id !== trackId && !this.activeVoices.has(id)
+      );
+      if (!oldest) break;
+      this.decodedBuffers.delete(oldest);
+    }
+  }
+
+  private async loadDecodedBuffer(trackId: MusicTrackId): Promise<AudioBuffer | null> {
+    const cached = this.decodedBuffers.get(trackId);
+    if (cached) {
+      this.touchDecodedBuffer(trackId, cached);
+      return cached;
+    }
+
+    const existingPromise = this.pendingDecodes.get(trackId);
+    if (existingPromise) return existingPromise;
+
+    const ctx = this.ctx;
+    if (!ctx || typeof fetch === 'undefined') return null;
 
     const cfg = MUSIC_TRACKS[trackId];
-    const audio = new Audio(this.getTrackUrl(cfg.file));
-    audio.loop = cfg.loop;
-    audio.preload = 'metadata';
-    (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+    const url = this.getTrackUrl(cfg.file);
 
-    const channel: TrackChannel = {
-      id: trackId,
-      audio,
-      finished: false,
-      needsReload: false,
-      fadeVolume: 0,
-      fadeStart: 0,
-      fadeTarget: 0,
-      fadeStartTime: 0,
-      fadeDurationMs: 0,
-      pauseAtZero: false,
+    const decodePromise = fetch(url)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((arr) => ctx.decodeAudioData(arr))
+      .then((decoded) => {
+        this.touchDecodedBuffer(trackId, decoded);
+        return decoded;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.pendingDecodes.delete(trackId);
+      });
+
+    this.pendingDecodes.set(trackId, decodePromise);
+    return decodePromise;
+  }
+
+  private recordVoiceOffset(voice: ActiveVoice): void {
+    if (!this.ctx || voice.duration <= 0) return;
+    const elapsed = Math.max(0, this.ctx.currentTime - voice.startedAtCtxTime);
+    const pos = voice.startOffset + elapsed;
+    if (voice.loop) {
+      this.trackOffsets.set(voice.id, pos % voice.duration);
+    } else {
+      this.trackOffsets.set(voice.id, Math.min(voice.duration, pos));
+    }
+  }
+
+  private clearVoiceStopTimer(voice: ActiveVoice): void {
+    if (voice.stopTimer !== null) {
+      if (typeof window !== 'undefined') {
+        window.clearTimeout(voice.stopTimer);
+      }
+      voice.stopTimer = null;
+    }
+  }
+
+  private stopVoice(voice: ActiveVoice, fadeSec: number, saveOffset: boolean): void {
+    if (saveOffset) {
+      this.recordVoiceOffset(voice);
+    }
+    this.clearVoiceStopTimer(voice);
+    voice.stopping = true;
+
+    const ctx = this.ctx;
+    const safeFade = Math.max(0.02, fadeSec);
+    if (ctx) {
+      const now = ctx.currentTime;
+      const currentVal = voice.gain.gain.value;
+      voice.gain.gain.cancelScheduledValues(now);
+      voice.gain.gain.setValueAtTime(currentVal, now);
+      voice.gain.gain.linearRampToValueAtTime(0, now + safeFade);
+    }
+
+    const finalizeStop = () => {
+      voice.stopTimer = null;
+      try {
+        voice.source.onended = null;
+        voice.source.stop();
+      } catch {
+        // Ignore already-stopped source
+      }
+      try {
+        voice.source.disconnect();
+        voice.gain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      if (this.activeVoices.get(voice.id) === voice) {
+        this.activeVoices.delete(voice.id);
+      }
     };
 
-    audio.addEventListener('ended', () => {
-      channel.finished = true;
-      this.onTrackEndedCallback?.(cfg.id);
-      if (this.currentCue?.trackId === cfg.id && this.currentCue.nextTrackOnEnd) {
+    if (typeof window !== 'undefined' && safeFade > 0.03) {
+      voice.stopTimer = window.setTimeout(finalizeStop, Math.round(safeFade * 1000) + 40);
+    } else {
+      finalizeStop();
+    }
+  }
+
+  private stopAllMusicVoices(fadeSec: number, saveOffset: boolean): void {
+    for (const voice of Array.from(this.activeVoices.values())) {
+      this.stopVoice(voice, fadeSec, saveOffset);
+    }
+  }
+
+  private startVoiceWithBuffer(
+    trackId: MusicTrackId,
+    buffer: AudioBuffer,
+    fadeSec: number,
+    restart: boolean
+  ): void {
+    if (!this.ctx || !this.musicBusGain) return;
+    if (this.muted || this.musicMuted || this.tabHidden) return;
+    if (this.currentCue?.trackId !== trackId) return;
+
+    const existing = this.activeVoices.get(trackId);
+    if (existing && !existing.stopping) {
+      if (!restart) return;
+      this.stopVoice(existing, 0.04, false);
+    }
+
+    const cfg = MUSIC_TRACKS[trackId];
+    const ctx = this.ctx;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = cfg.loop;
+
+    const gain = ctx.createGain();
+    const now = ctx.currentTime;
+    const safeFade = Math.max(0.02, fadeSec);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(cfg.trimGain, now + safeFade);
+
+    source.connect(gain);
+    gain.connect(this.musicBusGain);
+
+    const savedOffset = restart ? 0 : this.trackOffsets.get(trackId) ?? 0;
+    const safeOffset =
+      buffer.duration > 0.05
+        ? cfg.loop
+          ? savedOffset % buffer.duration
+          : Math.min(savedOffset, Math.max(0, buffer.duration - 0.05))
+        : 0;
+
+    const voice: ActiveVoice = {
+      id: trackId,
+      source,
+      gain,
+      duration: buffer.duration,
+      loop: cfg.loop,
+      startOffset: safeOffset,
+      startedAtCtxTime: now,
+      stopping: false,
+      stopTimer: null,
+    };
+
+    source.onended = () => {
+      if (this.activeVoices.get(trackId) === voice) {
+        this.activeVoices.delete(trackId);
+      }
+      if (voice.stopping || voice.loop) return;
+
+      this.finishedTracks.add(trackId);
+      this.trackOffsets.set(trackId, 0);
+      this.onTrackEndedCallback?.(trackId);
+      if (this.currentCue?.trackId === trackId && this.currentCue.nextTrackOnEnd) {
         this.setMusicCue({
           trackId: this.currentCue.nextTrackOnEnd,
           fadeSec: 1.0,
           restartOnEnter: false,
         });
       }
-    });
-
-    audio.addEventListener('error', () => {
-      channel.needsReload = true;
-      this.bindAutoplayUnlock();
-    });
-
-    this.applyChannelVolume(channel);
-    this.channels.set(trackId, channel);
-    return channel;
-  }
-
-  private startFadeLoop(): void {
-    if (this.fadeRafId !== null || typeof requestAnimationFrame === 'undefined') return;
-    const tick = (now: number) => {
-      let anyActive = false;
-      for (const ch of this.channels.values()) {
-        if (ch.fadeDurationMs <= 0) continue;
-        const elapsed = Math.max(0, now - ch.fadeStartTime);
-        const t = Math.min(1, elapsed / ch.fadeDurationMs);
-        ch.fadeVolume = ch.fadeStart + (ch.fadeTarget - ch.fadeStart) * t;
-        this.applyChannelVolume(ch);
-
-        if (t >= 1) {
-          ch.fadeVolume = ch.fadeTarget;
-          ch.fadeDurationMs = 0;
-          if (ch.pauseAtZero && ch.fadeTarget <= 0.001) {
-            ch.pauseAtZero = false;
-            if (this.currentCue?.trackId !== ch.id && !ch.audio.paused) {
-              ch.audio.pause();
-            }
-          }
-        } else {
-          anyActive = true;
-        }
-      }
-
-      if (anyActive) {
-        this.fadeRafId = requestAnimationFrame(tick);
-      } else {
-        this.fadeRafId = null;
-      }
     };
-    this.fadeRafId = requestAnimationFrame(tick);
+
+    this.activeVoices.set(trackId, voice);
+    source.start(now, safeOffset);
   }
 
-  private stopFadeLoop(): void {
-    if (this.fadeRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
-      cancelAnimationFrame(this.fadeRafId);
-      this.fadeRafId = null;
-    }
-  }
+  private ensureCurrentTrackPlaying(fadeSec: number, restart = false): void {
+    if (!this.currentCue || this.muted || this.musicMuted || this.tabHidden) return;
+    if (!this.ctx || this.ctx.state !== 'running') return;
 
-  private fadeChannelTo(
-    channel: TrackChannel,
-    targetGain: number,
-    fadeSec: number,
-    pauseAtZero = false
-  ): void {
-    const durationMs = Math.max(0, Math.round(fadeSec * 1000));
-    if (durationMs <= 20 || typeof requestAnimationFrame === 'undefined' || typeof performance === 'undefined') {
-      channel.fadeVolume = targetGain;
-      channel.fadeStart = targetGain;
-      channel.fadeTarget = targetGain;
-      channel.fadeDurationMs = 0;
-      channel.pauseAtZero = false;
-      this.applyChannelVolume(channel);
-      if (pauseAtZero && targetGain <= 0.001 && !channel.audio.paused) {
-        channel.audio.pause();
-      }
+    const trackId = this.currentCue.trackId;
+    if (this.finishedTracks.has(trackId) && !restart) return;
+
+    const existing = this.activeVoices.get(trackId);
+    if (existing && !existing.stopping && !restart) {
       return;
     }
 
-    channel.fadeStart = channel.fadeVolume;
-    channel.fadeTarget = targetGain;
-    channel.fadeStartTime = performance.now();
-    channel.fadeDurationMs = durationMs;
-    channel.pauseAtZero = pauseAtZero;
-    this.applyChannelVolume(channel);
-    this.startFadeLoop();
-  }
-
-  private tryPlayChannel(ch: TrackChannel): void {
-    if (ch.needsReload) {
-      ch.needsReload = false;
-      try {
-        ch.audio.load();
-      } catch {
-        // Ignore load errors
-      }
+    const cached = this.decodedBuffers.get(trackId);
+    if (cached) {
+      this.touchDecodedBuffer(trackId, cached);
+      this.startVoiceWithBuffer(trackId, cached, fadeSec, restart);
+      return;
     }
 
-    if (!ch.audio.paused) return;
-    const playPromise = ch.audio.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
-      void playPromise
-        .then(() => {
-          if (this.ctx?.state === 'running' && this.currentCue?.trackId === ch.id) {
-            this.removeAutoplayListeners();
-          }
-        })
-        .catch(() => {
-          // Re-arm gesture unlock so the next user tap starts playback cleanly
-          this.bindAutoplayUnlock();
-        });
-    }
-  }
-
-  private ensureCurrentChannelPlaying(): void {
-    if (!this.currentCue || this.muted || this.musicMuted || this.tabHidden) return;
-    const cfg = MUSIC_TRACKS[this.currentCue.trackId];
-    const ch = this.getOrCreateChannel(cfg.id);
-    if (!ch || ch.finished) return;
-
-    // Fade cleanly in if paused or quiet
-    if (ch.audio.paused && ch.fadeVolume < 0.05) {
-      ch.fadeVolume = Math.min(0.25, cfg.trimGain);
-    }
-    this.fadeChannelTo(ch, cfg.trimGain, 0.35, false);
-    this.tryPlayChannel(ch);
+    void this.loadDecodedBuffer(trackId).then((buffer) => {
+      if (!buffer) return;
+      if (this.currentCue?.trackId !== trackId) return;
+      if (this.muted || this.musicMuted || this.tabHidden) return;
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      this.startVoiceWithBuffer(trackId, buffer, fadeSec, restart);
+    });
   }
 
   public setMusicCue(cue: MusicCueDecision, forceRestart = false): void {
-    if (this.currentCue?.trackId === cue.trackId && !forceRestart) {
-      this.currentCue = cue;
+    const sameTrack = this.currentCue?.trackId === cue.trackId;
+    this.currentCue = cue;
+
+    if (sameTrack && !forceRestart) {
       if (!this.muted && !this.musicMuted && !this.tabHidden) {
-        this.ensureCurrentChannelPlaying();
+        this.ensureCurrentTrackPlaying(0.35, false);
       }
       return;
     }
 
-    const incomingCfg = MUSIC_TRACKS[cue.trackId];
-    this.currentCue = cue;
-
-    // Fade out all other playing/active channels
-    for (const ch of this.channels.values()) {
-      if (ch.id === cue.trackId) continue;
-      if (!ch.audio.paused || ch.fadeVolume > 0) {
-        this.fadeChannelTo(ch, 0, cue.fadeSec, true);
-      }
+    // Fade out all other playing voices cleanly
+    for (const voice of Array.from(this.activeVoices.values())) {
+      if (voice.id === cue.trackId) continue;
+      this.stopVoice(voice, cue.fadeSec, true);
     }
 
-    const incoming = this.getOrCreateChannel(cue.trackId);
-    if (!incoming) return;
-
-    if (cue.restartOnEnter || forceRestart || incoming.finished) {
-      try {
-        incoming.audio.currentTime = 0;
-      } catch {
-        // Ignore if metadata not loaded yet
-      }
-      incoming.finished = false;
+    const shouldRestart = cue.restartOnEnter || forceRestart || this.finishedTracks.has(cue.trackId);
+    if (shouldRestart) {
+      this.finishedTracks.delete(cue.trackId);
+      this.trackOffsets.set(cue.trackId, 0);
     }
 
     if (this.muted || this.musicMuted || this.tabHidden) {
-      this.fadeChannelTo(incoming, 0, 0.02, true);
       return;
     }
 
-    if (incoming.audio.paused) {
-      incoming.fadeVolume = 0;
-      this.applyChannelVolume(incoming);
-    }
-
-    this.fadeChannelTo(incoming, incomingCfg.trimGain, cue.fadeSec, false);
-    this.tryPlayChannel(incoming);
+    this.ensureCurrentTrackPlaying(cue.fadeSec, shouldRestart);
   }
 
   private throttle(key: string, minIntervalMs: number): boolean {

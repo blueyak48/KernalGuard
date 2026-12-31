@@ -258,90 +258,156 @@ describe('MusicCueResolver & soundtrack catalog', () => {
     }).not.toThrow();
   });
 
-  it('plays music via native HTMLAudioElement without createMediaElementSource and recovers after autoplay block', () => {
-    const created: Array<{
-      src: string;
+  it('mixes decoded Web Audio music and SFX on a single AudioContext without dropping during combat', async () => {
+    const fetchedUrls: string[] = [];
+    const startedSources: Array<{
       loop: boolean;
-      volume: number;
-      muted: boolean;
-      paused: boolean;
-      playCalls: number;
-      pauseCalls: number;
-      rejectNextPlay: boolean;
-      play: () => Promise<void>;
-      pause: () => void;
-      load: () => void;
-      addEventListener: () => void;
+      started: boolean;
+      stopped: boolean;
+      buffer: { duration: number } | null;
+      onended: (() => void) | null;
     }> = [];
+    let oscillatorCount = 0;
 
-    const prevAudio = (globalThis as { Audio?: unknown }).Audio;
-    class FakeAudio {
-      public src: string;
-      public loop = false;
-      public preload = '';
-      public playsInline = false;
-      public volume = 1;
-      public muted = false;
-      public paused = true;
-      public currentTime = 0;
-      public playCalls = 0;
-      public pauseCalls = 0;
-      public rejectNextPlay = false;
+    const makeParam = () => ({
+      value: 1,
+      setValueAtTime(v: number) {
+        this.value = v;
+      },
+      setTargetAtTime(v: number) {
+        this.value = v;
+      },
+      linearRampToValueAtTime(v: number) {
+        this.value = v;
+      },
+      exponentialRampToValueAtTime(v: number) {
+        this.value = v;
+      },
+      cancelScheduledValues() {},
+    });
 
-      constructor(src: string) {
-        this.src = src;
-        created.push(this);
+    class FakeAudioContext {
+      public state: AudioContextState = 'running';
+      public currentTime = 1;
+      public sampleRate = 44100;
+      public destination = {};
+      public resume = async () => {
+        this.state = 'running';
+      };
+      public suspend = async () => {
+        this.state = 'suspended';
+      };
+      public createGain() {
+        return { gain: makeParam(), connect() {}, disconnect() {} };
       }
-      public addEventListener(): void {}
-      public load(): void {}
-      public pause(): void {
-        this.paused = true;
-        this.pauseCalls += 1;
+      public createDynamicsCompressor() {
+        return {
+          threshold: makeParam(),
+          knee: makeParam(),
+          ratio: makeParam(),
+          attack: makeParam(),
+          release: makeParam(),
+          connect() {},
+        };
       }
-      public play(): Promise<void> {
-        this.playCalls += 1;
-        if (this.rejectNextPlay) {
-          this.rejectNextPlay = false;
-          this.paused = true;
-          return Promise.reject(new Error('NotAllowedError'));
-        }
-        this.paused = false;
-        return Promise.resolve();
+      public createOscillator() {
+        oscillatorCount += 1;
+        return {
+          type: 'sine',
+          frequency: makeParam(),
+          connect() {},
+          start() {},
+          stop() {},
+        };
+      }
+      public createBuffer(_ch: number, len: number) {
+        const data = new Float32Array(len);
+        return { getChannelData: () => data, duration: len / this.sampleRate };
+      }
+      public createBufferSource() {
+        const rec = {
+          loop: false,
+          started: false,
+          stopped: false,
+          buffer: null as { duration: number } | null,
+          onended: null as (() => void) | null,
+          connect() {},
+          disconnect() {},
+          start() {
+            rec.started = true;
+          },
+          stop() {
+            rec.stopped = true;
+          },
+        };
+        startedSources.push(rec);
+        return rec;
+      }
+      public async decodeAudioData() {
+        return { duration: 120 } as unknown as AudioBuffer;
       }
     }
 
-    (globalThis as { Audio?: unknown }).Audio = FakeAudio;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevFetch = globalThis.fetch;
+
+    (globalThis as { window?: unknown }).window = {
+      AudioContext: FakeAudioContext,
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      fetchedUrls.push(String(input));
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new ArrayBuffer(16),
+      } as unknown as Response;
+    }) as typeof fetch;
+
     try {
       const engine = new AudioEngine();
       engine.configure(0.65, false, false);
+      engine.unlock();
 
-      // Initial menu cue starts checkpoint_telemetry at non-zero native volume
-      engine.setMusicCue({ trackId: 'checkpoint_telemetry', fadeSec: 0, restartOnEnter: false });
-      expect(created).toHaveLength(1);
-      expect(created[0].src).toMatch(/^\.?\/audio\/music\/checkpoint-telemetry\.m4a$/);
-      expect(created[0].muted).toBe(false);
-      expect(created[0].volume).toBeGreaterThan(0.25);
-      expect(created[0].paused).toBe(false);
-
-      // Switching cue to perimeter_bus fades/pauses previous track and starts new track
+      // Start combat track
       engine.setMusicCue({ trackId: 'perimeter_bus', fadeSec: 0, restartOnEnter: false });
-      expect(created).toHaveLength(2);
-      expect(created[0].paused).toBe(true);
-      expect(created[1].src).toMatch(/^\.?\/audio\/music\/perimeter-bus\.m4a$/);
-      expect(created[1].paused).toBe(false);
-      expect(created[1].volume).toBeGreaterThan(0.25);
+      await new Promise((r) => setTimeout(r, 10));
 
-      // Muting music pauses and mutes immediately; unmuting resumes
+      expect(fetchedUrls).toHaveLength(1);
+      expect(fetchedUrls[0]).toMatch(/^\.?\/audio\/music\/perimeter-bus\.m4a$/);
+      expect(startedSources).toHaveLength(1);
+      expect(startedSources[0].started).toBe(true);
+      expect(startedSources[0].stopped).toBe(false);
+      expect(startedSources[0].loop).toBe(true);
+
+      // Firing combat SFX on the same AudioContext must NOT stop or restart the music voice
+      engine.handleEvent({
+        type: 'shotFired',
+        towerType: 'firewall',
+        from: { x: 0, y: 0 },
+        to: { x: 10, y: 10 },
+        color: '#22d3ee',
+      });
+      engine.setMusicCue({ trackId: 'perimeter_bus', fadeSec: 1.0, restartOnEnter: false });
+      expect(oscillatorCount).toBeGreaterThan(0);
+      expect(startedSources[0].stopped).toBe(false);
+      expect(startedSources).toHaveLength(1);
+
+      // Muting music stops the active music voice; unmuting restarts cleanly from decoded cache without refetching
       engine.configure(0.65, false, true);
-      expect(created[1].paused).toBe(true);
-      expect(created[1].muted).toBe(true);
+      expect(startedSources[0].stopped).toBe(true);
 
       engine.configure(0.65, false, false);
-      expect(created[1].paused).toBe(false);
-      expect(created[1].muted).toBe(false);
-      expect(created[1].volume).toBeGreaterThan(0.25);
+      expect(fetchedUrls).toHaveLength(1);
+      expect(startedSources).toHaveLength(2);
+      expect(startedSources[1].started).toBe(true);
+      expect(startedSources[1].stopped).toBe(false);
     } finally {
-      (globalThis as { Audio?: unknown }).Audio = prevAudio;
+      (globalThis as { window?: unknown }).window = prevWindow;
+      globalThis.fetch = prevFetch;
     }
   });
 });
